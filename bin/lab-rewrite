@@ -1,0 +1,1103 @@
+#!/usr/bin/env python3
+"""lab-rewrite: corpus-guided manuscript rewrite with a reader-critique loop (neuroai-lab skill "rewrite", v2).
+
+    lab-rewrite <project_dir> --manuscript <main.tex> --venue <card> [--run] [--out DIR] [--sections S1,S2] [--pages N]
+                [--corpus DIR | --no-corpus] [--cycles 2]
+
+0. Style corpus: the newest project/writing/corpus/<date>/ for the venue, or a new one (lab-corpus: 30 close open-access
+   papers downloaded, the 10 best kept; style_profile.md and model paragraphs by function).
+1. Plan (checkpoint without --run): argument map, the gaps an outside reader would hit, structural edits, a brief per
+   paragraph with its function, soft word budgets.
+2. Baseline scores; section rewrites on the strong model, each paragraph written from exemplars of its function;
+   fidelity checks in code, an independent verifier, up to two repair rounds (what still fails goes back to the original).
+3. Flow pass over the joins.
+4. Critique cycles (--cycles): blind readers with different lenses (outside scientist, venue referee, editor arguing for
+   acceptance, stylist with the corpus) read the whole paper in parallel; paragraphs flagged by two or more readers, or
+   with a major problem, are revised and checked again.
+5. Final scores, compile with a page check (compression only if over the limit), report.md and compare.html.
+The manuscript is never modified.
+
+Each agent is a separate `claude -p` call with no tools (all text is in the prompt) and its own model,
+effort and budget (see PASSES). The cost of the whole run is appended to the project's log.md.
+"""
+import argparse, concurrent.futures as cf, datetime as dt, difflib, html, json, pathlib, re, subprocess, sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import labwrite as LW  # noqa: E402
+import labprofile  # noqa: E402
+
+LAB = pathlib.Path(__file__).resolve().parent.parent
+PROMPTS = LAB / "skills" / "rewrite" / "prompts"
+PASSES = {  # name: (model, effort, budget per call in USD)
+    "plan":    ("claude-opus-5-5",   "high",   6.00),
+    "score":   ("claude-sonnet-5-5", "medium", 0.80),
+    "rewrite": ("claude-opus-5-5",   "high",   4.00),
+    "rewrite_strong": ("claude-opus-5-5", "high", 4.00),   # the abstract
+    "compress": ("claude-opus-5-5",  "medium", 2.00),
+    "verify":  ("claude-sonnet-5-5", "medium", 0.80),
+    "repair":  ("claude-opus-5-5",   "high",   3.00),
+    "flow":    ("claude-opus-5-5",   "high",   6.00),
+    "read":    ("claude-opus-5-5",   "high",   5.00),
+    "revise":  ("claude-opus-5-5",   "high",   4.00),
+}
+METRICS = ["clarity", "flow", "explanation", "voice", "claims_evidence", "hedging", "terminology", "venue_fit"]
+READERS = {   # the critique cycle: one blind reader per lens
+    "outsider": "A scientist from a neighbouring field (e.g. a systems neuroscientist or a machine-learning researcher who is not a theorist in this subfield). You are clever and willing, but you know none of the paper's jargon. You flag every term used before it is defined, every step whose reason is not given, every result whose meaning is not spelled out, and every place you had to reread.",
+    "referee": "An experienced referee for the venue below, expert in the subfield. You judge whether the argument is laid out so that a referee can follow and check it: is the question clear, is each result tied to the question, are claims sized to the evidence (both over- and under-claiming), are the figures explained, does the Discussion say what follows and what does not.",
+    "editor": "The handling editor, who would like to accept the paper and reads it as its advocate. You find what is strongest in it and check that the writing makes that strength obvious: the gap in the Introduction, the main result, the take-home message. You flag where the paper undersells itself, buries its best result, or loses momentum.",
+    "stylist": "A writing coach who knows the STYLE PROFILE and the EXEMPLARS below (the strongest close papers in this venue). You flag prose that does not read like them: choppy strings of short unlinked sentences, tangled long ones, lists where an argument is needed, machine-written tells (STYLE Part C), restating closers, unnatural or promotional wording, and paragraphs whose first sentence does not state their point.",
+}
+FROZEN_ENVS = r"(figure\*?|table\*?|equation\*?|align\*?|gather\*?|multline\*?|proposition|theorem|lemma|corollary|definition|algorithm|wrapfigure)"
+COSTS = LW.COSTS
+
+
+# ----------------------------------------------------------------------------- parsing
+def parse(tex):
+    """Split a LaTeX manuscript into head, sections (abstract or front matter + \\section bodies) and tail.
+    Each section is a list of blocks: {"kind": "prose"|"frozen", "id": ..., "text": ...}. Starred sections count, and a
+    manuscript without an abstract environment (e.g. an abstract and author summary inside a box) gets its front
+    matter as section A, where only paragraphs of 40 or more words are prose."""
+    start = tex.index("\\begin{document}")
+    ends = [m.start() for m in re.finditer(r"\\bibliographystyle|\\bibliography\{|\\appendix|\\section\*?\{(?:NeurIPS Paper Checklist|Supporting information)\}", tex)]
+    end = min([e for e in ends if e > start] or [tex.index("\\end{document}")])
+    head, body, tail = tex[:start], tex[start:end], tex[end:]
+    sections = []
+    a0, a1 = body.find("\\begin{abstract}"), body.find("\\end{abstract}")
+    pre = body
+    if a0 >= 0 and a1 > a0:
+        pre_abs = body[:a0 + len("\\begin{abstract}")]
+        abstract = body[a0 + len("\\begin{abstract}"):a1]
+        post_abs = body[a1:]
+        head, pre = head + pre_abs, post_abs
+        sections.append({"id": "A", "title": "Abstract", "lead": "", "blocks": blocks_of("A", abstract)})
+    parts = re.split(r"(?m)^(?=\\section\*?\{)", pre)
+    sections_lead = parts.pop(0) if parts and not re.match(r"\\section\*?\{", parts[0]) else ""
+    if not sections and sections_lead.strip():
+        sections.append({"id": "A", "title": "Front matter (abstract, summary)", "lead": "", "blocks": blocks_of("A", sections_lead, min_words=40)})
+        sections_lead = ""
+    for k, p in enumerate(parts, 1):
+        title = re.match(r"\\section\*?\{(.*?)\}", p).group(1)
+        sid = f"S{k}"
+        sections.append({"id": sid, "title": title, "lead": "", "blocks": blocks_of(sid, p)})
+    return {"head": head, "between": sections_lead, "sections": sections, "tail": tail}
+
+
+def layout_line(line):
+    """A line that is LaTeX layout rather than prose: fewer than 4 words once commands and braces are removed."""
+    t = re.sub(r"\\[A-Za-z@]+\*?(\[[^\]]*\])?(\{[^{}]*\})*", " ", line)
+    t = re.sub(r"[{}\[\]%]", " ", t)
+    return len(re.findall(r"[A-Za-z]{2,}", t)) < 4
+
+
+def front_blocks(sid, text, min_words):
+    """Front matter: runs of plain-text lines with at least min_words words are prose; every other line is frozen."""
+    out, np_, nf = [], 0, 0
+    for b in re.split(r"\n[ \t]*\n", text):
+        if not b.strip():
+            continue
+        runs, cur, kind = [], [], None
+        for line in b.strip("\n").split("\n"):
+            k = "text" if (line.strip() and not line.lstrip().startswith(("\\", "{", "}", "%"))) else "frozen"   # a short last line ("found.") is still text
+            if k != kind and cur:
+                runs.append((kind, cur)); cur = []
+            kind = k; cur.append(line)
+        if cur:
+            runs.append((kind, cur))
+        merged = []   # a short text run is frozen; neighbouring frozen runs are joined
+        for k, ls in runs:
+            k = "prose" if k == "text" and len(" ".join(ls).split()) >= min_words else "frozen"
+            if merged and merged[-1][0] == k == "frozen":
+                merged[-1][1].extend(ls)
+            else:
+                merged.append((k, list(ls)))
+        for k, ls in merged:
+            if k == "prose":
+                np_ += 1; out.append({"kind": "prose", "id": f"{sid}.P{np_:02d}", "text": "\n".join(ls)})
+            else:
+                nf += 1; out.append({"kind": "frozen", "id": f"{sid}.F{nf:02d}", "text": "\n".join(ls)})
+    return out
+
+
+def blocks_of(sid, text, min_words=0):
+    if min_words:
+        return front_blocks(sid, text, min_words)
+    raw = re.split(r"\n[ \t]*\n", text)
+    out, np_, nf = [], 0, 0
+    for b in raw:
+        if not b.strip():
+            continue
+        lines = b.strip("\n").split("\n")
+        # leading heading / label / comment / layout lines become their own frozen block, and so do trailing layout lines
+        lead, trail = [], []
+        cmdline = lambda l: l.lstrip().startswith(("\\", "{", "}", "%")) and layout_line(l) and not re.match(r"\s*\\(cite|ref|eqref|cref|Cref|autoref|S[NTF]|MS)\b", l)
+        while lines and (re.match(r"\s*(\\(sub)*section\*?\{|\\label\{|%)", lines[0]) or cmdline(lines[0])):
+            lead.append(lines.pop(0))
+        while lines and cmdline(lines[-1]) and not re.match(r"\s*\\end\{(" + FROZEN_ENVS[1:-1] + r")\}", lines[-1]):
+            trail.insert(0, lines.pop())
+        if lead:
+            nf += 1; out.append({"kind": "frozen", "id": f"{sid}.F{nf:02d}", "text": "\n".join(lead)})
+        if lines:
+            rest = "\n".join(lines)
+            words = len(re.findall(r"[A-Za-z]{2,}", re.sub(r"\\[A-Za-z]+(\{[^}]*\})?", "", rest)))
+            if re.match(r"\s*\\begin\{" + FROZEN_ENVS + r"\}", rest) or words < max(3, min_words):
+                nf += 1; out.append({"kind": "frozen", "id": f"{sid}.F{nf:02d}", "text": rest + ("\n" + "\n".join(trail) if trail else "")}); trail = []
+            else:
+                np_ += 1; out.append({"kind": "prose", "id": f"{sid}.P{np_:02d}", "text": rest})
+        if trail:
+            nf += 1; out.append({"kind": "frozen", "id": f"{sid}.F{nf:02d}", "text": "\n".join(trail)})
+    return out
+
+
+END_LABEL = "labrewrite:end"
+
+def assemble(doc, new_sections, mark=False):
+    """new_sections: {sid: [ {"id","sources","text"} ... ]}. Frozen blocks keep their original position:
+    each is emitted before the first new paragraph whose earliest source comes after it.
+    Layout: head (up to \\begin{abstract}) + abstract + between (\\end{abstract} ...) + sections + tail."""
+    def render(s):
+        pos = {b["id"]: i for i, b in enumerate(s["blocks"])}
+        frozen = [(i, b) for i, b in enumerate(s["blocks"]) if b["kind"] == "frozen"]
+        parts, fi, last = [], 0, -1
+        for p in new_sections.get(s["id"], []):
+            here = [pos[x] for x in p.get("sources", []) if x in pos]
+            at = min(here) if here else last
+            while fi < len(frozen) and frozen[fi][0] < at:
+                parts.append(frozen[fi][1]["text"]); fi += 1
+            parts.append(p["text"]); last = max(last, at)
+        parts += [b["text"] for _, b in frozen[fi:]]
+        return "\n\n".join(parts)
+    out = [doc["head"]]
+    secs = doc["sections"]
+    if secs and secs[0]["id"] == "A":
+        out.append("\n" + render(secs[0]) + "\n")
+        secs = secs[1:]
+    out.append(doc["between"])
+    for s in secs:
+        out.append(render(s) + "\n\n")
+    if mark:   # marks the end of the main text, so that the page it falls on can be read from the .aux
+        out.append("\\label{" + END_LABEL + "}\n")
+    out.append(doc["tail"])
+    return "".join(out)
+
+
+# ----------------------------------------------------------------------------- checks
+REF_CMDS = r"(?:cite[tp]?\*?|ref|eqref|autoref|cref|Cref|label|SN|ST|SF|MS|url|href)"
+
+def invariants(text):
+    t = text
+    items = []
+    items += [("cmd", m.group(0)) for m in re.finditer(r"\\" + REF_CMDS + r"(?:\[[^\]]*\])?\{[^}]*\}", t)]
+    items += [("math", re.sub(r"\s+", "", m.group(0))) for m in re.finditer(r"\$[^$]+\$", t)]
+    items += [("paragraph", m.group(0)) for m in re.finditer(r"\\paragraph\{[^}]*\}", t)]
+    no_cmd = re.sub(r"\\" + REF_CMDS + r"(?:\[[^\]]*\])?\{[^}]*\}", " ", t)
+    no_cmd = re.sub(r"\$[^$]+\$", " ", no_cmd)
+    items += [("number", n) for n in re.findall(r"(?<![A-Za-z])\d+(?:\.\d+)?", no_cmd)]
+    return items
+
+
+def multiset_diff(a, b):
+    from collections import Counter
+    ca, cb = Counter(a), Counter(b)
+    return sorted((ca - cb).elements()), sorted((cb - ca).elements())
+
+
+def plain(text):
+    t = re.sub(r"\$[^$]*\$", " X ", text)
+    t = re.sub(r"\\[A-Za-z]+\*?(\[[^\]]*\])?(\{[^}]*\})?", lambda m: " " + (m.group(2)[1:-1] if m.group(2) and not re.match(r"\\" + REF_CMDS, m.group(0)) else "") + " ", t)
+    t = re.sub(r"[{}~\\]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def readability(text):
+    """Computed indicators given to the scorer and reported (sentence rhythm, links, machine-written tells)."""
+    st = LW.style_stats([text])
+    return {k: st[k] for k in ("words", "sent_mean", "sent_sd", "connectors_per_100", "ai_tells_per_1000")} | {"ai_tells": LW.ai_tells_in(text)}
+
+
+def nwords(text):
+    return len(re.findall(r"[A-Za-z][A-Za-z\-']*", plain(text)))
+
+
+# ----------------------------------------------------------------------------- agents
+def call(pass_name, prompt, label, out_dir):
+    return LW.call(PASSES[pass_name] + (pass_name,), prompt, label, out_dir)
+
+
+def fill(name, **kw):
+    t = (PROMPTS / f"{name}.md").read_text(encoding="utf-8")
+    for k, v in kw.items():
+        t = t.replace(f"<<{k}>>", str(v))
+    return t
+
+
+def ctx_files(proj, venue, corpus=None):
+    rd = lambda p: p.read_text(encoding="utf-8") if p.exists() else "(missing)"
+    claims = rd(proj / "project" / "CLAIMS.md")
+    terms = claims[claims.find("## Terms"):] if "## Terms" in claims else "(no frozen terms table)"
+    C = {"STYLE": rd(labprofile.file("STYLE.md")), "IDENTITY": rd(labprofile.file("IDENTITY.md")), "TARGET": rd(proj / "TARGET.md"),
+         "CLAIMS": claims, "TERMS": terms, "VENUE": rd(labprofile.venue(venue)),
+         "PROFILE": "(no style corpus)", "EXEMPLARS": [], "CORPUS_STATS": {}}
+    if corpus:
+        C["PROFILE"] = rd(corpus / "style_profile.md")
+        ex = corpus / "exemplars.jsonl"
+        C["EXEMPLARS"] = [json.loads(l) for l in ex.read_text(encoding="utf-8").splitlines() if l.strip()] if ex.exists() else []
+        st = corpus / "stats.json"
+        C["CORPUS_STATS"] = json.loads(st.read_text()).get("corpus", {}) if st.exists() else {}
+    C["NGRAMS"] = LW.ngram_index([e["text"] for e in C["EXEMPLARS"]])
+    return C
+
+
+def exemplars_for(C, functions, per=2, cap=8):
+    """Model paragraphs for the given functions: `per` each, at most `cap` in all, best first."""
+    out, seen = [], set()
+    for f in dict.fromkeys(functions):
+        rows = [e for e in C["EXEMPLARS"] if e.get("function") == f][:per]
+        for e in rows:
+            if len(out) < cap and e["text"] not in seen:
+                seen.add(e["text"]); out.append(e)
+    if not out:
+        return "(no exemplars)"
+    return "\n\n".join(f"[{e['function']}] ({e.get('title', '')[:70]}, {e.get('venue', '')} {e.get('year', '')})\n{e['text']}" for e in out)
+
+
+def figure_text(block, msdir):
+    """A frozen figure or table block for context: the block itself, plus any caption file it loads by name
+    (e.g. \\mainfig{fig1}{...} with captions/fig1.tex next to the manuscript)."""
+    txt = block[:2500]
+    for tok in dict.fromkeys(re.findall(r"\{([A-Za-z0-9_\-/]+)\}", block)):
+        for cand in (msdir / "captions" / f"{tok}.tex", msdir / f"{tok}.tex", msdir / "captions" / f"{tok}_caption.tex"):
+            if cand.is_file():
+                txt += f"\n[caption from {cand.name}]: " + cand.read_text(encoding="utf-8", errors="replace")[:2500]
+                break
+    return txt
+
+
+def is_figure(block):
+    return bool(re.search(r"\\begin\{(figure|table|equation|align)|\\[A-Za-z]*fig[A-Za-z]*(\[[^\]]*\])?\{|\\includegraphics", block))
+
+
+def find_corpus(proj, venue):
+    root = proj / "project" / "writing" / "corpus"
+    if not root.exists():
+        return None
+    for d in sorted(root.iterdir(), reverse=True):
+        m = d / "corpus.json"
+        if m.exists() and (d / "style_profile.md").exists() and json.loads(m.read_text()).get("venue") == venue:
+            return d
+    return None
+
+
+def tagged(doc, with_frozen=True):
+    out = []
+    for s in doc["sections"]:
+        out.append(f"\n===== [{s['id']}] {s['title']} =====")
+        for b in s["blocks"]:
+            if b["kind"] == "prose":
+                out.append(f"[{b['id']}] {b['text']}")
+            elif with_frozen:
+                out.append(f"[{b['id']}: frozen: {re.sub(r'\s+', ' ', b['text'])[:1500]}]")
+    return "\n\n".join(out)
+
+
+# ----------------------------------------------------------------------------- passes
+def do_plan(doc, C, total, out, length_note=""):
+    inputs = (f"## LENGTH\n{length_note}\n\n" if length_note else "") + (f"## STYLE\n{C['STYLE']}\n\n## IDENTITY\n{C['IDENTITY']}\n\n## TARGET\n{C['TARGET']}\n\n## CLAIMS\n{C['CLAIMS']}\n\n"
+              f"## VENUE\n{C['VENUE']}\n\n## STYLE PROFILE\n{C['PROFILE']}\n\n## MANUSCRIPT\n{tagged(doc)}")
+    plan = call("plan", fill("plan", TOTAL_WORDS=total, INPUTS=inputs), "1_plan", out)
+    (out / "plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
+    md = ["# Rewrite plan (pass 1)\n", "## Structural edits\n"]
+    for e in plan.get("structural_edits", []):
+        md.append(f"- **{e.get('op')}** {', '.join(e.get('ids', []))} → {e.get('target', '')}: {e.get('why', '')}")
+    md.append("\n## Word budgets\n")
+    for s in plan.get("sections", []):
+        md.append(f"- {s['id']}: {s.get('word_budget')} words; order: {' '.join(s.get('order', []))}")
+    md.append("\n## Where an outside reader would get lost\n")
+    for g in plan.get("reader_gaps", []):
+        md.append(f"- {g.get('id')}: {g.get('gap')}")
+    md.append(f"\n## Global notes\n{plan.get('global_notes', '')}\n")
+    (out / "plan.md").write_text("\n".join(md), encoding="utf-8")
+    return plan
+
+
+def do_score(paras, C, label, out):
+    """paras: list of (id, text). One scorer agent for the list."""
+    body = "\n\n".join(f"[{pid}] (computed indicators: {json.dumps(readability(t))})\n{t}" for pid, t in paras)
+    inputs = (f"## STYLE\n{C['STYLE']}\n\n## STYLE PROFILE\n{C['PROFILE']}\n\n## VENUE\n{C['VENUE']}\n\n## CLAIMS\n{C['CLAIMS']}\n\n"
+              f"## CORPUS INDICATORS (whole papers, for reference)\n{json.dumps({k: C['CORPUS_STATS'].get(k) for k in ('sent_mean', 'sent_sd', 'connectors_per_100', 'ai_tells_per_1000')})}\n\n## PARAGRAPHS\n{body}")
+    try:
+        res = call("score", fill("score", INPUTS=inputs), label, out).get("scores", {})
+    except RuntimeError:
+        res = {}
+    for pid, t in paras:
+        res.setdefault(pid, {})["computed"] = readability(t)
+    return res
+
+
+PID = r"(?:S\d+|A)\.P\d+"
+
+
+def owners(plan, prose):
+    """Which section rewrites each original paragraph. A paragraph belongs to the section whose plan "order" lists it;
+    a paragraph that no order lists (merged away) belongs to the first section whose briefs mention it; anything left
+    stays in its own section. A paragraph that another section's brief only refers to is context there, never text
+    to rewrite (otherwise its content appears twice)."""
+    own = {}
+    for s in plan.get("sections", []):
+        for i in s.get("order", []):
+            if i in prose:
+                own.setdefault(i, s["id"])
+    for s in plan.get("sections", []):
+        for b in s.get("briefs", {}).values():
+            for i in re.findall(PID, b.get("instructions", "")):
+                if i in prose:
+                    own.setdefault(i, s["id"])
+    for i in prose:
+        own.setdefault(i, i.split(".")[0])
+    return own
+
+
+def sec_words(paras):
+    return sum(nwords(p["text"]) for p in paras)
+
+
+def reused_ok(item, known):
+    """An added symbol or cross-reference that the manuscript already uses is not a fidelity problem."""
+    kind, v = item
+    return v in known and (kind == "math" or (kind == "cmd" and re.match(r"\\(ref|eqref|autoref|cref|Cref|SN|ST|SF|MS)\b", v)))
+
+
+def do_rewrite(sid, plan_sec, need, prose, own, scores, neighbours, budget, C, out, frozen=""):
+    mentioned = [i for b in plan_sec.get("briefs", {}).values() for i in re.findall(PID, b.get("instructions", "")) if i in prose]
+    refs = [i for i in dict.fromkeys(mentioned) if own.get(i) != sid]
+    orig = "\n\n".join(f"[{i}] {prose[i]}" for i in need)
+    sc = "\n".join(f"{i}: " + ", ".join(f"{m}={scores.get(i, {}).get(m, '?')}" for m in METRICS) + f" | weakest: {scores.get(i, {}).get('weakest', '')}" for i in need)
+    ctx = neighbours
+    if refs:
+        ctx += ("\n\nParagraphs of other sections that the plan refers to. They stay in their own section: do not rewrite, "
+                "move or restate them; refer to them in a clause at most.\n\n" + "\n\n".join(f"[{i}] {prose[i]}" for i in refs))
+    funcs = [b.get("function", "other") for b in plan_sec.get("briefs", {}).values()] or (["abstract"] if sid == "A" else [])
+    inputs = (f"## STYLE\n{C['STYLE']}\n\n## STYLE PROFILE\n{C['PROFILE']}\n\n## EXEMPLARS (models of moves and rhythm; never copy their words)\n{exemplars_for(C, funcs)}\n\n"
+              f"## IDENTITY\n{C['IDENTITY']}\n\n## VENUE\n{C['VENUE']}\n\n## FROZEN TERMS\n{C['TERMS']}\n\n"
+              f"## PLAN FOR THIS SECTION ({sid})\n{json.dumps(plan_sec, indent=1, ensure_ascii=False)}\n\n"
+              f"## ORIGINAL PARAGRAPHS ({sum(nwords(prose[i]) for i in need)} words)\n{orig}\n\n## THIS SECTION'S FIGURES, TABLES AND EQUATIONS (frozen; context)\n{frozen or '(none)'}\n\n"
+              f"## SCORES\n{sc}\n\n## CONTEXT (do not rewrite)\n{ctx}")
+    now_st, cs = LW.style_stats([prose[i] for i in need]), C.get("CORPUS_STATS") or {}
+    rhythm = (f"mean sentence length {now_st['sent_mean']} words now, corpus {cs.get('sent_mean', '?')}; share of sentences under 12 words "
+              f"{now_st['short_share']} now, corpus {cs.get('short_share', '?')}; connectors per 100 words {now_st['connectors_per_100']} now, "
+              f"corpus {cs.get('connectors_per_100', '?')}; 'we/our' per 100 words {now_st['we_per_100']} now, corpus {cs.get('we_per_100', '?')}") if cs else "(no corpus)"
+    return call("rewrite_strong" if sid == "A" else "rewrite", fill("rewrite", BUDGET=budget, RHYTHM=rhythm, INPUTS=inputs), f"3_rewrite_{sid}", out)
+
+
+def clean(sid, paras, need, prose, plan_dropped, notes):
+    """Keep a section's rewrite inside the section: drop a paragraph that only rewrites another section's text, and put
+    back the original of any paragraph the rewrite left out."""
+    out = []
+    for p in paras:
+        src = list(p.get("sources", []))
+        foreign = [x for x in src if x in prose and x not in need]
+        mine = [x for x in src if x not in foreign]
+        if foreign and not [x for x in mine if x in prose]:
+            notes.append(f"{sid}: {p.get('id')} removed; it rewrote {', '.join(foreign)}, which belongs to another section")
+            continue
+        out.append({"id": p["id"], "sources": mine, "text": p["text"].strip(), "changes": p.get("changes", "")})
+    covered = {x for p in out for x in p["sources"]}
+    for k, x in enumerate(need):
+        if x in covered or x in plan_dropped:
+            continue
+        at = next((j for j, p in enumerate(out) if any(y in need and need.index(y) > k for y in p["sources"])), len(out))
+        out.insert(at, {"id": x, "sources": [x], "text": prose[x], "orig": "not covered by the rewrite"})
+        notes.append(f"{sid}: {x} was left out by the rewrite; original kept")
+    return out
+
+
+def do_compress(sid, paras, budget, k, C, out):
+    w = sec_words(paras)
+    body = "\n\n".join(f"[{p['id']}] ({nwords(p['text'])} words)\n{p['text']}" for p in paras if not p.get("orig"))
+    inputs = f"## STYLE\n{C['STYLE']}\n\n## SECTION {sid}\n{body}"
+    try:
+        res = call("compress", fill("compress", BUDGET=budget, WORDS=w, CUT=w - budget, INPUTS=inputs), f"3_compress{k}_{sid}", out)
+    except RuntimeError:
+        return paras
+    got = {p.get("id"): p.get("text", "") for p in res.get("paragraphs", [])}
+    done = []
+    for p in paras:   # a shorter paragraph is accepted only if every number, citation, reference and formula is still there
+        t = got.get(p["id"], "").strip()
+        ok = t and not p.get("orig") and nwords(t) < nwords(p["text"]) and not any(multiset_diff(invariants(p["text"]), invariants(t)))
+        done.append(dict(p, text=t) if ok else p)
+    return done
+
+
+REFERENCE = {"text": ""}   # the original manuscript's prose, set in main(); the verifier may accept content moved from it
+
+
+def do_verify(pairs, label, out):
+    body = "\n\n".join(f"### Rewritten {nid}\nORIGINAL ({', '.join(srcs)}):\n{orig}\n\nREWRITTEN:\n{new}" for nid, srcs, orig, new in pairs)
+    ref = f"## REFERENCE (the original manuscript, prose only)\n{REFERENCE['text']}\n\n" if REFERENCE["text"] else ""
+    return call("verify", fill("verify", INPUTS=ref + "## PARAGRAPHS TO CHECK\n" + body), label, out).get("checks", {})
+
+
+def do_repair(items, C, label, out):
+    """items: (id, original, rewritten, [problem lines], word cap)."""
+    body = "\n\n".join(f"### {pid} (at most {cap} words)\nORIGINAL:\n{orig}\n\nREWRITTEN:\n{new}\n\nPROBLEMS:\n" + "\n".join(f"- {x}" for x in probs)
+                       for pid, orig, new, probs, cap in items)
+    res = call("repair", fill("repair", INPUTS=f"## STYLE\n{C['STYLE']}\n\n## FROZEN TERMS\n{C['TERMS']}\n\n## PARAGRAPHS TO REPAIR\n{body}"), label, out)
+    return {p.get("id"): p.get("text", "").strip() for p in res.get("paragraphs", [])}
+
+
+def revert(paras, pid, prose, rank):
+    """Put the originals back for one rewritten paragraph and for every paragraph that shares a source with it."""
+    grp, srcs, grew = {pid}, set(), True
+    while grew:
+        grew = False
+        for q in paras:
+            mine = {x for x in q.get("sources", []) if x in prose}
+            if q["id"] in grp and not mine <= srcs:
+                srcs |= mine; grew = True
+            elif q["id"] not in grp and mine & srcs:
+                grp.add(q["id"]); grew = True
+    out, placed = [], False
+    for q in paras:
+        if q["id"] not in grp:
+            out.append(q)
+        elif not placed:
+            out += [{"id": x, "sources": [x], "text": prose[x], "orig": "reverted"} for x in sorted(srcs, key=rank.get)]
+            placed = True
+    return out
+
+
+def compile_pages(ms, out, tex_text, name):
+    """Compile a copy (with the end-of-main-text label) from the manuscript's folder, into <out>/build.
+    Returns the page on which the main text ends, the page count and the number of LaTeX errors."""
+    build = out / "build"
+    build.mkdir(exist_ok=True)
+    (build / f"{name}.tex").write_text(tex_text, encoding="utf-8")
+    bbl = ms.with_suffix(".bbl")
+    if bbl.exists():   # same citations as the manuscript, so its bibliography can be reused
+        (build / f"{name}.bbl").write_text(bbl.read_text(encoding="utf-8", errors="replace"), encoding="utf-8")
+    res = {"end_page": None, "pages": None, "errors": None, "undefined": None}
+    try:
+        for _ in range(3):
+            subprocess.run(["pdflatex", "-interaction=nonstopmode", f"-output-directory={build}", f"-jobname={name}", str(build / f"{name}.tex")],
+                           cwd=ms.parent, capture_output=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        res["problem"] = str(e); return res
+    aux, log = build / f"{name}.aux", build / f"{name}.log"
+    if aux.exists():
+        m = re.search(r"\\newlabel\{" + re.escape(END_LABEL) + r"\}\{\{[^{}]*\}\{(\d+)\}", aux.read_text(encoding="utf-8", errors="replace"))
+        res["end_page"] = int(m.group(1)) if m else None
+    if log.exists():
+        lt = log.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"Output written on .*?\((\d+) pages?", lt, re.S)
+        res.update(pages=int(m.group(1)) if m else None, errors=len(re.findall(r"(?m)^!", lt)),
+                   undefined=len(re.findall(r"(Citation|Reference).*undefined", lt)))
+    return res
+
+
+def overflow_words(pdf, limit):
+    """Rough number of main-text words that fall after the page limit (text of the later pages, up to the references)."""
+    try:
+        r = subprocess.run(["pdftotext", "-f", str(limit + 1), "-layout", str(pdf), "-"], capture_output=True, text=True, timeout=60)
+        txt = re.split(r"(?m)^\s*References\s*$", r.stdout)[0]
+        return max(20, len(re.findall(r"[A-Za-z][A-Za-z\-']*", txt)))
+    except (OSError, subprocess.TimeoutExpired):
+        return 80
+
+
+# ----------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("project")
+    ap.add_argument("--manuscript", required=True)
+    ap.add_argument("--venue", required=True)
+    ap.add_argument("--run", action="store_true", help="run all passes (default: plan only)")
+    ap.add_argument("--out")
+    ap.add_argument("--sections", help="rewrite only these sections, e.g. A,S7 (the others keep their text)")
+    ap.add_argument("--pages", type=int, help="page limit of the main text (default: read from the venue card)")
+    ap.add_argument("--corpus", help="style corpus folder (default: the newest for this venue, built with lab-corpus if none)")
+    ap.add_argument("--no-corpus", action="store_true", help="write without a style corpus")
+    ap.add_argument("--cycles", type=int, default=2, help="reader-critique and revision cycles after the flow pass")
+    ap.add_argument("--max-words", type=int, help="hard limit on the words of the main-text prose (budgets, revisions and a final cut obey it)")
+    ap.add_argument("--abstract-words", type=int, help="hard limit on the abstract paragraph (the first prose paragraph of section A)")
+    a = ap.parse_args()
+    proj = pathlib.Path(a.project).resolve()
+    ms = (proj / a.manuscript).resolve() if not pathlib.Path(a.manuscript).is_absolute() else pathlib.Path(a.manuscript)
+    today = dt.date.today().isoformat()
+    out = pathlib.Path(a.out).resolve() if a.out else ms.parent / "drafts" / f"{today}_rewrite"
+    out.mkdir(parents=True, exist_ok=True)
+    tex = ms.read_text(encoding="utf-8")
+    doc = parse(tex)
+    corpus = None
+    if not a.no_corpus:
+        corpus = pathlib.Path(a.corpus).resolve() if a.corpus else find_corpus(proj, a.venue)
+        if corpus is None:
+            print("no style corpus for this venue: building one with lab-corpus (about 15 minutes)", flush=True)
+            r = subprocess.run([sys.executable, str(LAB / "bin" / "lab-corpus"), str(proj), "--venue", a.venue, "--manuscript", str(ms)],
+                               capture_output=True, text=True)
+            print(r.stdout[-1500:], r.stderr[-800:], flush=True)
+            corpus = find_corpus(proj, a.venue)
+        if corpus is None:
+            print("  ! no style corpus could be built; continuing without one", flush=True)
+    print(f"style corpus: {corpus}", flush=True)
+    C = ctx_files(proj, a.venue, corpus)
+    prose = {b["id"]: b["text"] for s in doc["sections"] for b in s["blocks"] if b["kind"] == "prose"}
+    REFERENCE["text"] = "\n\n".join(f"[{i}] {t}" for i, t in prose.items())
+    rank = {i: k for k, i in enumerate(prose)}
+    total = sum(nwords(t) for t in prose.values())
+    print(f"{ms.name}: {len(doc['sections'])} sections, {len(prose)} prose paragraphs, {total} words", flush=True)
+    (out / "parsed.json").write_text(json.dumps(doc["sections"], indent=1, ensure_ascii=False), encoding="utf-8")
+    # round-trip check: assembling the unchanged paragraphs must give back the manuscript text
+    same = {s["id"]: [{"id": b["id"], "sources": [b["id"]], "text": b["text"]} for b in s["blocks"] if b["kind"] == "prose"] for s in doc["sections"]}
+    rt = assemble(doc, same)
+    norm = lambda x: re.sub(r"\s+", " ", x).strip()
+    if norm(rt) != norm(tex):
+        (out / "roundtrip_mismatch.tex").write_text(rt, encoding="utf-8")
+        sys.exit("round-trip of the unchanged manuscript failed; see roundtrip_mismatch.tex")
+
+    plan_path = out / "plan.json"
+    length_note = ""
+    if a.max_words:
+        length_note = f"HARD LIMIT: the main-text prose must total at most {a.max_words} words (now {total}). Set the section budgets to fit it; cut repetition and tallies first."
+    if a.abstract_words:
+        length_note += f" The abstract paragraph must be at most {a.abstract_words} words."
+    plan = json.loads(plan_path.read_text()) if plan_path.exists() else do_plan(doc, C, total, out, length_note)
+    print(f"plan: {len(plan.get('structural_edits', []))} structural edits -> {out / 'plan.md'}", flush=True)
+    if not a.run:
+        log_cost(proj, out, "plan only"); return
+
+    secs = {s["id"]: s for s in doc["sections"]}
+    order = [s["id"] for s in doc["sections"]]
+    psec = {s["id"]: s for s in plan.get("sections", [])}
+    sec_prose = {sid: [(b["id"], b["text"]) for b in secs[sid]["blocks"] if b["kind"] == "prose"] for sid in secs}
+    own = owners(plan, prose)
+    plan_dropped = {i for e in plan.get("structural_edits", []) if e.get("op") == "drop" for i in e.get("ids", [])}
+    known = {v for k, v in invariants(tex) if k in ("cmd", "math")}
+    notes = []
+
+    # pass 2a: baseline scores, one scorer per section (reused if this folder already has them for every paragraph)
+    sb = out / "scores_before.json"
+    base = json.loads(sb.read_text()) if sb.exists() else {}
+    if not all(i in base for i in prose):
+        base = {}
+        with cf.ThreadPoolExecutor(6) as ex:
+            for r in ex.map(lambda sid: do_score(sec_prose[sid], C, f"2_score_before_{sid}", out), [s for s in secs if sec_prose[s]]):
+                base.update(r)
+        sb.write_text(json.dumps(base, indent=1), encoding="utf-8")
+    print(f"baseline scores: {len(base)} paragraphs", flush=True)
+
+    # pass 2b: section rewrites, each held to its word budget
+    def neighbours(sid):
+        i = order.index(sid); txt = []
+        if i > 0 and sec_prose[order[i - 1]]:
+            txt.append(f"End of previous section: {sec_prose[order[i - 1]][-1][1]}")
+        if i + 1 < len(order) and sec_prose[order[i + 1]]:
+            txt.append(f"Start of next section: {sec_prose[order[i + 1]][0][1]}")
+        return "\n\n".join(txt)
+    todo = [sid for sid in order if sid in psec and psec[sid].get("order")]
+    if a.sections:
+        todo = [sid for sid in todo if sid in a.sections.split(",")]
+    def need_of(sid):   # the originals this section rewrites: its planned order first, then merged-in paragraphs
+        mine = [i for i in prose if own[i] == sid]
+        return [i for i in psec.get(sid, {}).get("order", []) if i in mine] + [i for i in mine if i not in psec.get(sid, {}).get("order", [])]
+    need = {sid: need_of(sid) for sid in todo}
+    sec_orig = {sid: sum(nwords(prose[i]) for i in need[sid]) for sid in todo}
+    budget = {sid: psec[sid].get("word_budget") or sec_orig[sid] for sid in todo}
+    hard = bool(a.max_words)
+    if hard:   # scale the plan's budgets so that the whole main text fits the limit
+        fixed = sum(nwords(t) for sid in secs if sid not in todo for _, t in sec_prose[sid])
+        room = max(1, a.max_words - fixed)
+        f = min(1.0, room / max(1, sum(budget.values())))
+        budget = {sid: int(budget[sid] * f) for sid in todo}
+        print(f"hard length limit {a.max_words} words: section budgets {budget}", flush=True)
+    originals = lambda sid, why: [{"id": i, "sources": [i], "text": prose[i], "orig": why} for i in need[sid]]
+    def frozen_of(sid):
+        return "\n\n".join(figure_text(b["text"], ms.parent) for b in secs[sid]["blocks"] if b["kind"] == "frozen" and is_figure(b["text"])) if sid in secs else ""
+    def rewrite_section(sid):
+        try:
+            r = do_rewrite(sid, psec[sid], need[sid], prose, own, base, neighbours(sid), budget[sid], C, out, frozen_of(sid))
+        except RuntimeError:
+            notes.append(f"{sid}: the rewrite call failed; original kept")
+            return originals(sid, "rewrite failed")
+        paras = clean(sid, r.get("paragraphs", []), need[sid], prose, plan_dropped, notes)
+        if sec_words(paras) > (1.03 if hard else 1.15) * budget[sid]:   # soft budgets cut back only a clear overrun; hard ones any
+            paras = do_compress(sid, paras, budget[sid] if hard else int(1.1 * budget[sid]), 1, C, out)
+        return paras
+    with cf.ThreadPoolExecutor(6) as ex:
+        new = dict(zip(todo, ex.map(rewrite_section, todo)))
+    for sid in order:   # sections that are not rewritten keep the paragraphs that no rewritten section took
+        if sid not in new:
+            new[sid] = [{"id": i, "sources": [i], "text": t, "orig": "not rewritten"} for i, t in sec_prose[sid] if own[i] not in todo or own[i] == sid]
+    words_pass2 = {sid: sec_words(new[sid]) for sid in todo}
+    print("rewrites: " + ", ".join(f"{sid} {words_pass2[sid]}/{budget[sid]}" for sid in todo), flush=True)
+
+    # pass 2c: checks, one repair round, then the originals come back for whatever still fails
+    def orig_of(p):
+        return "\n\n".join(prose[x] for x in p.get("sources", []) if x in prose)
+    def checks(stage):
+        rows = {}
+        for sid in order:
+            for p in stage[sid]:
+                srcs = [x for x in p.get("sources", []) if x in prose]
+                miss, add = multiset_diff(sum((invariants(prose[x]) for x in srcs), []), invariants(p["text"]))
+                rows[p["id"]] = {"section": sid, "sources": srcs, "missing": miss, "added": add}
+        # an item that left one paragraph but is present in another new paragraph of the document is fine
+        all_new = sum((invariants(p["text"]) for sid in order for p in stage[sid]), [])
+        all_old = sum((invariants(t) for i, t in prose.items() if i not in plan_dropped), [])
+        doc_missing, doc_added = multiset_diff(all_old, all_new)
+        return rows, doc_missing, [x for x in doc_added if not reused_ok(x, known)]
+    def verify_all(stage, label_prefix, only=None):
+        jobs = []
+        for sid in order:
+            pairs = [(p["id"], p.get("sources", []), orig_of(p), p["text"]) for p in stage[sid]
+                     if not p.get("orig") and (only is None or p["id"] in only)]
+            if pairs:
+                jobs.append((sid, pairs))
+        def one(j):   # an unverified paragraph is treated as failed, never as passed
+            try:
+                return do_verify(j[1], f"{label_prefix}_{j[0]}", out)
+            except RuntimeError:
+                return {x[0]: [{"kind": "unverified", "severity": "major", "detail": "the verifier call failed"}] for x in j[1]}
+        res = {}
+        with cf.ThreadPoolExecutor(6) as ex:
+            for r in ex.map(one, jobs):
+                res.update(r)
+        return res
+    def rescore(stage, label_prefix, only=None):
+        res = {}
+        jobs = [(sid, [(p["id"], p["text"]) for p in stage[sid] if not p.get("orig") and (only is None or p["id"] in only)]) for sid in order]
+        with cf.ThreadPoolExecutor(6) as ex:
+            for r in ex.map(lambda j: do_score(j[1], C, f"{label_prefix}_{j[0]}", out), [j for j in jobs if j[1]]):
+                res.update(r)
+        return res
+    def problems(stage, ver):
+        """Per rewritten paragraph: [(severity, text)] from the code check and the verifier."""
+        rows, dmiss, dadd = checks(stage)
+        dm, da, probs = set(dmiss), set(dadd), {}
+        for sid in order:
+            for p in stage[sid]:
+                if p.get("orig"):
+                    continue
+                L = [("major", f"code check: {x[0]} {x[1]} is in the original but no longer anywhere in the manuscript; put it back") for x in dict.fromkeys(rows[p["id"]]["missing"]) if x in dm]
+                L += [("major", f"code check: {x[0]} {x[1]} is not in the original; remove it") for x in dict.fromkeys(rows[p["id"]]["added"]) if x in da]
+                L += [(v.get("severity", "major") if v.get("severity") in ("major", "minor") else "major", f"{v.get('kind')}: {v.get('detail', '')}")
+                      for v in (ver.get(p["id"]) or []) if isinstance(v, dict)]
+                L += [("major", f"copy check: the words '{x[:90]}' are copied from an exemplar paper; say it in your own words") for x in LW.copied_spans(p["text"], C["NGRAMS"])]
+                tells = LW.ai_tells_in(p["text"])
+                if tells:
+                    L.append(("minor", f"style: machine-written tells {', '.join(sorted(set(t.lower() for t in tells)))[:120]}; rephrase"))
+                if L:
+                    probs[p["id"]] = L
+        return probs
+    ver2 = verify_all(new, "4_verify")
+    pr = problems(new, ver2)
+    n_major = sum(any(s == "major" for s, _ in L) for L in pr.values())
+    print(f"checks: {len(pr)} paragraph(s) with remarks, {n_major} with a major one; repairing", flush=True)
+    def repair_section(sid):
+        items = [(p["id"], orig_of(p), p["text"], [f"[{s}] {d}" for s, d in pr[p["id"]]], max(nwords(p["text"]), nwords(orig_of(p))))
+                 for p in new[sid] if p["id"] in pr]
+        if not items:
+            return sid, {}
+        try:
+            fixed = do_repair(items, C, f"4_repair_{sid}", out)
+        except RuntimeError:
+            return sid, {}
+        caps = {i[0]: i[4] for i in items}
+        return sid, {k: t for k, t in fixed.items() if k in caps and t and nwords(t) <= caps[k] + 5}
+    def repair_section_r2(sid):
+        items = [(p["id"], orig_of(p), p["text"], [f"[{s}] {d}" for s, d in pr[p["id"]]], max(nwords(p["text"]), nwords(orig_of(p))))
+                 for p in new[sid] if p["id"] in pr]
+        if not items:
+            return sid, {}
+        try:
+            fixed = do_repair(items, C, f"4_repair2_{sid}", out)
+        except RuntimeError:
+            return sid, {}
+        caps = {i[0]: i[4] for i in items}
+        return sid, {k: t for k, t in fixed.items() if k in caps and t and nwords(t) <= caps[k] + 5}
+    repaired = set()
+    for rnd in (1, 2):   # up to two repair rounds; what still has a major problem then goes back to the original
+        if rnd == 2:
+            pr = {k: v for k, v in pr.items() if any(s == "major" for s, _ in v)}
+            if not pr:
+                break
+        fixed_now = set()
+        with cf.ThreadPoolExecutor(6) as ex:
+            for sid, fixed in ex.map(lambda sid: repair_section(sid) if rnd == 1 else repair_section_r2(sid), order):
+                new[sid] = [dict(p, text=fixed[p["id"]]) if p["id"] in fixed else p for p in new[sid]]
+                fixed_now |= set(fixed)
+        repaired |= fixed_now
+        ver2b = verify_all(new, f"4_verify_repair{rnd}", only=fixed_now) if fixed_now else {}
+        ver2 = {**ver2, **{k: ver2b.get(k, []) for k in fixed_now}}   # a repaired paragraph is judged on its new text
+        pr = problems(new, ver2)
+    reverted = {}
+    for sid in order:
+        for pid in [p["id"] for p in new[sid]]:
+            if pid in pr and any(s == "major" for s, _ in pr[pid]) and any(p["id"] == pid for p in new[sid]):
+                reverted[pid] = [d for s, d in pr[pid] if s == "major"]
+                new[sid] = revert(new[sid], pid, prose, rank)
+    sc2 = rescore(new, "4_score_after")
+    print(f"pass 2 done: {len(repaired)} repaired, {len(reverted)} reverted to the original", flush=True)
+
+    # pass 3: flow
+    edit_budget = int(0.15 * total)
+    flat = "\n\n".join(f"===== [{s['id']}] {s['title']} =====\n\n" + "\n\n".join(f"[{p['id']}] {p['text']}" for p in new[s["id"]]) for s in doc["sections"])
+    words_now = sum(sec_words(new[sid]) for sid in order)
+    inputs = (f"## STYLE\n{C['STYLE']}\n\n## STYLE PROFILE\n{C['PROFILE']}\n\n## IDENTITY\n{C['IDENTITY']}\n\n## VENUE\n{C['VENUE']}\n\n## FROZEN TERMS\n{C['TERMS']}\n\n## PLAN NOTES\n{plan.get('global_notes', '')}\n\n"
+              f"## MANUSCRIPT (after the section rewrites; figures, tables and equations are not shown and stay in place)\n{flat}")
+    try:
+        flow = call("flow", fill("flow", EDIT_BUDGET=edit_budget, TOTAL_WORDS=words_now, INPUTS=inputs), "5_flow", out)
+    except RuntimeError:
+        flow = {"edits": [], "notes": "the flow call failed"}; notes.append("flow pass failed; no flow edits")
+    cur = {p["id"]: p for sid in order for p in new[sid]}
+    edits, rejected = {}, {}
+    for e in flow.get("edits", []):   # a flow edit must keep every number, citation, reference and formula of the paragraph
+        pid, t = e.get("id"), (e.get("text") or "").strip()
+        if pid not in cur or not t:
+            continue
+        miss, add = multiset_diff(invariants(cur[pid]["text"]), invariants(t))
+        add = [x for x in add if not reused_ok(x, known)]
+        if miss or add:
+            rejected[pid] = "changed " + ", ".join(x[1] for x in (miss + add)[:4])
+        else:
+            edits[pid] = dict(e, text=t)
+    grow = lambda pid: nwords(edits[pid]["text"]) - nwords(cur[pid]["text"])
+    planned = sum(budget.values()) + sum(sec_words(new[sid]) for sid in order if sid not in todo)
+    while edits and sum(grow(i) for i in edits) > max(0, planned - words_now, int(0.02 * words_now)):   # the flow pass may grow the text by 2% at most
+        worst = max(edits, key=grow)
+        if grow(worst) <= 0:
+            break
+        rejected[worst] = "made the manuscript longer"; del edits[worst]
+    pairs = [(pid, [pid], cur[pid]["text"], edits[pid]["text"]) for pid in edits]
+    try:
+        ver3 = do_verify(pairs, "6_verify_flow", out) if pairs else {}
+    except RuntimeError:
+        ver3 = {pid: [{"kind": "unverified", "severity": "major", "detail": "the verifier call failed"}] for pid in edits}
+    for pid in list(edits):
+        if any(isinstance(v, dict) and v.get("severity", "major") != "minor" for v in ver3.get(pid) or []):
+            rejected[pid] = "verifier: " + "; ".join(v.get("detail", "")[:80] for v in ver3[pid] if isinstance(v, dict)); del edits[pid]
+    final = {sid: [dict(p, text=edits[p["id"]]["text"], orig=None) if p["id"] in edits else p for p in new[sid]] for sid in order}
+    sc3 = dict(sc2)
+    if edits:
+        sc3.update(rescore(final, "6_score_final", only=set(edits)))
+
+    # pass 4: critique cycles. Blind readers with different lenses read the whole paper in parallel; paragraphs that two
+    # or more readers flag, or that get a major issue, are revised (checked like any rewrite: fidelity in code, copy
+    # check, verifier against the authors' original; a revision that fails keeps the previous text).
+    fn_of = {pid: b.get("function", "other") for sp in plan.get("sections", []) for pid, b in sp.get("briefs", {}).items()}
+    cycles, revised_any = [], set()
+    def full_text(stage):
+        parts = []
+        for s in doc["sections"]:
+            parts.append(f"===== [{s['id']}] {s['title']} =====")
+            for p in stage[s["id"]]:
+                parts.append(f"[{p['id']}] {p['text']}")
+            fz = [figure_text(b["text"], ms.parent) for b in s["blocks"] if b["kind"] == "frozen" and is_figure(b["text"])]
+            if fz:
+                parts.append("(figures, tables and equations of this section)\n" + "\n\n".join(fz))
+        return "\n\n".join(parts)
+    for cyc in range(1, a.cycles + 1):
+        txt = full_text(final)
+        def read(role):
+            extra = f"## STYLE PROFILE\n{C['PROFILE']}\n\n## EXEMPLARS\n{exemplars_for(C, [e.get('function') for e in C['EXEMPLARS']], per=1, cap=10)}\n\n## STYLE Part C\n{C['STYLE'][C['STYLE'].find('## Part C'):C['STYLE'].find('## Part D')]}\n\n" if role == "stylist" else ""
+            try:
+                return role, call("read", fill("read", ROLE=READERS[role], INPUTS=f"## VENUE\n{C['VENUE']}\n\n{extra}## MANUSCRIPT\n{txt}"), f"8_read{cyc}_{role}", out)
+            except RuntimeError:
+                return role, {}
+        with cf.ThreadPoolExecutor(4) as ex:
+            reports = dict(ex.map(read, READERS))
+        cur_ids = {p["id"]: sid for sid in order for p in final[sid]}
+        flags = {}   # pid -> [(role, severity, text)]
+        for role, rep in reports.items():
+            for l in rep.get("lost", []) or []:
+                if isinstance(l, dict) and l.get("id") in cur_ids:
+                    flags.setdefault(l["id"], []).append((role, "minor", f"{role} got lost: {l.get('why', '')}"))
+            for it in rep.get("issues", []) or []:
+                if not isinstance(it, dict):
+                    continue
+                for pid in it.get("ids", []) or []:
+                    if pid in cur_ids:
+                        flags.setdefault(pid, []).append((role, it.get("severity", "minor"), f"{role}: {it.get('problem', '')} Suggestion: {it.get('suggestion', '')}"))
+        targets = {pid: L for pid, L in flags.items() if len({r for r, _, _ in L}) >= 2 or any(sev == "major" for _, sev, _ in L)}
+        cap = max(3, int(0.4 * len(cur_ids)))
+        targets = dict(sorted(targets.items(), key=lambda kv: -len(kv[1]))[:cap])
+        summary = {"cycle": cyc, "flags": sum(len(v) for v in flags.values()), "targets": len(targets),
+                   "lost": {r: len(rep.get("lost", []) or []) for r, rep in reports.items()},
+                   "central_claim": {r: rep.get("central_claim", "") for r, rep in reports.items()},
+                   "verdicts": {r: rep.get("verdict", "") for r, rep in reports.items()},
+                   "strengths": {r: rep.get("strengths", []) for r, rep in reports.items()}}
+        (out / f"readers_cycle{cyc}.json").write_text(json.dumps({"reports": reports, "targets": targets}, indent=1, ensure_ascii=False), encoding="utf-8")
+        print(f"critique cycle {cyc}: {summary['flags']} flags, {len(targets)} paragraph(s) to revise; lost: {summary['lost']}", flush=True)
+        if not targets:
+            cycles.append(summary); break
+        def revise_section(sid):
+            tg = [p for p in final[sid] if p["id"] in targets]
+            if not tg:
+                return sid, {}
+            body = "\n\n".join(f"### {p['id']} (function: {fn_of.get(p['id']) or next((fn_of.get(x) for x in p.get('sources', []) if fn_of.get(x)), 'other')}; {nwords(p['text'])} words)\n"
+                                f"CURRENT:\n{p['text']}\n\nORIGINAL (the authors' text before the rewrite):\n{orig_of(p) or '(new bridging paragraph)'}\n\nREADERS:\n" + "\n".join(f"- [{sev}] {t}" for _, sev, t in targets[p['id']])
+                             for p in tg)
+            sec_txt = "\n\n".join(f"[{p['id']}] {p['text']}" for p in final[sid])
+            funcs = [fn_of.get(p["id"]) or next((fn_of.get(x) for x in p.get("sources", []) if fn_of.get(x)), "other") for p in tg]
+            inputs = (f"## STYLE\n{C['STYLE']}\n\n## STYLE PROFILE\n{C['PROFILE']}\n\n## EXEMPLARS\n{exemplars_for(C, funcs)}\n\n## FROZEN TERMS\n{C['TERMS']}\n\n"
+                      f"## THE SECTION NOW ({sid})\n{sec_txt}\n\n## PARAGRAPHS TO REVISE\n{body}")
+            try:
+                res = call("revise", fill("revise", INPUTS=inputs), f"9_revise{cyc}_{sid}", out)
+            except RuntimeError:
+                return sid, {}
+            caps = {p["id"]: int((1.05 if hard else 1.3) * nwords(p["text"])) + 5 for p in tg}
+            return sid, {q.get("id"): q.get("text", "").strip() for q in res.get("paragraphs", []) if q.get("id") in caps and q.get("text") and nwords(q["text"]) <= caps[q["id"]]}
+        trial = {sid: list(final[sid]) for sid in order}
+        changed = set()
+        with cf.ThreadPoolExecutor(6) as ex:
+            for sid, fixed in ex.map(revise_section, order):
+                trial[sid] = [dict(p, text=fixed[p["id"]], orig=None, changes=(p.get("changes", "") + f" | cycle {cyc}: readers").strip(" |")) if p["id"] in fixed else p for p in trial[sid]]
+                changed |= set(fixed)
+        verc = verify_all(trial, f"9_verify{cyc}", only=changed) if changed else {}
+        prc = problems(trial, verc)
+        kept = set()
+        for sid in order:   # a revision with a major problem keeps the previous text
+            prev = {p["id"]: p for p in final[sid]}
+            final[sid] = [prev[p["id"]] if p["id"] in changed and any(sv == "major" for sv, _ in prc.get(p["id"], [])) else p for p in trial[sid]]
+            kept |= {p["id"] for p in trial[sid] if p["id"] in changed and not any(sv == "major" for sv, _ in prc.get(p["id"], []))}
+        revised_any |= kept
+        summary.update(revised=len(kept), rejected=len(changed - kept))
+        cycles.append(summary)
+        print(f"  revised {len(kept)}, rejected {len(changed - kept)}", flush=True)
+    if revised_any:
+        sc3.update(rescore(final, "10_score_after_readers", only=revised_any))
+
+    # hard word limits: cut the longest sections (checked like any rewrite) until the main text and the abstract fit
+    def cut_to(spill, weight, tag):
+        def one(sid):
+            cut = -(-spill * weight[sid] // max(1, sum(weight.values())))
+            if cut < 5:
+                return sid, final[sid], set()
+            got = do_compress(sid, final[sid], sec_words(final[sid]) - cut, tag, C, out)
+            changed = {p["id"] for p, q in zip(got, final[sid]) if p["text"] != q["text"]}
+            ver = do_verify([(p["id"], p.get("sources", []), orig_of(p), p["text"]) for p in got if p["id"] in changed], f"7_verify{tag}_{sid}", out) if changed else {}
+            bad = {i for i in changed if any(isinstance(v, dict) and v.get("severity", "major") != "minor" for v in ver.get(i) or [])}
+            return sid, [q if p["id"] in bad else p for p, q in zip(got, final[sid])], changed - bad
+        done = []
+        with cf.ThreadPoolExecutor(6) as ex:
+            for sid, paras, changed in ex.map(one, [sid for sid in weight if weight[sid]]):
+                final[sid] = paras; done += sorted(changed)
+        return done
+    word_cut = []
+    if a.abstract_words and "A" in final and final["A"]:
+        ab = final["A"][0]
+        for k in (1, 2):
+            if nwords(ab["text"]) <= a.abstract_words:
+                break
+            got = do_compress("A", [ab], a.abstract_words - 5, f"_abstract{k}", C, out)
+            t = got[0]["text"]
+            if t != ab["text"]:
+                ver = do_verify([(ab["id"], ab.get("sources", []), orig_of(ab), t)], f"7_verify_abstract{k}", out)
+                if not any(isinstance(v, dict) and v.get("severity", "major") != "minor" for v in ver.get(ab["id"]) or []):
+                    ab = dict(ab, text=t); final["A"][0] = ab; word_cut.append(ab["id"])
+        print(f"abstract: {nwords(final['A'][0]['text'])} words (limit {a.abstract_words})", flush=True)
+    if a.max_words:
+        for k in (1, 2, 3):
+            tot = sum(sec_words(final[sid]) for sid in order)
+            if tot <= a.max_words:
+                break
+            weight = {sid: max(0, sec_words(final[sid]) - budget[sid]) for sid in todo}
+            if sum(weight.values()) < tot - a.max_words:
+                weight = {sid: sec_words(final[sid]) for sid in todo if sid != "A"}
+            word_cut += cut_to(tot - a.max_words + 40, weight, f"_words{k}")
+        print(f"main text: {sum(sec_words(final[sid]) for sid in order)} words (limit {a.max_words})", flush=True)
+    if word_cut:
+        sc3.update(rescore(final, "7_score_words", only=set(word_cut)))
+
+    # compile and page check. Over the limit: cut the rewritten sections further (checked like any rewrite), and if that
+    # is not enough put sections back to the original, the longest relative to its original first.
+    m = re.search(r"at most (\d+) (?:content )?pages", C["VENUE"])
+    limit = a.pages or (int(m.group(1)) if m else None)
+    comp0 = compile_pages(ms, out, assemble(doc, same, mark=True), "original")
+    check = lambda: compile_pages(ms, out, assemble(doc, final, mark=True), "main_rewritten_check")
+    comp = check()
+    over = lambda: bool(limit and comp.get("end_page") and comp["end_page"] > limit)
+    fit_cut, sec_reverted = [], []
+    for k in (1, 2, 3):
+        if not over():
+            break
+        spill = overflow_words(out / "build" / "main_rewritten_check.pdf", limit) + 40   # words to remove, with a margin
+        live = {sid: sum(nwords(p["text"]) for p in final[sid] if not p.get("orig")) for sid in todo}
+        excess = {sid: max(0, sec_words(final[sid]) - budget[sid]) if live[sid] else 0 for sid in todo}
+        weight = excess if sum(excess.values()) >= spill else live
+        if not sum(weight.values()):
+            break
+        def fit_section(sid):
+            cut = -(-spill * weight[sid] // sum(weight.values()))
+            if cut < 5:
+                return sid, final[sid], set()
+            got = do_compress(sid, final[sid], sec_words(final[sid]) - cut, f"_fit{k}", C, out)
+            changed = {p["id"] for p, q in zip(got, final[sid]) if p["text"] != q["text"]}
+            ver = do_verify([(p["id"], p.get("sources", []), orig_of(p), p["text"]) for p in got if p["id"] in changed], f"7_verify_fit{k}_{sid}", out) if changed else {}
+            bad = {i for i in changed if any(isinstance(v, dict) and v.get("severity", "major") != "minor" for v in ver.get(i) or [])}
+            return sid, [q if p["id"] in bad else p for p, q in zip(got, final[sid])], changed - bad
+        before = sum(sec_words(final[sid]) for sid in order)
+        with cf.ThreadPoolExecutor(6) as ex:
+            for sid, paras, changed in ex.map(fit_section, todo):
+                final[sid] = paras
+                fit_cut += sorted(changed)
+        if sum(sec_words(final[sid]) for sid in order) == before:
+            break
+        comp = check()
+    while over():
+        left = [sid for sid in todo if any(not p.get("orig") for p in final[sid])]
+        if not left:
+            break
+        worst = max(left, key=lambda sid: sec_words(final[sid]) - sec_orig[sid])
+        final[worst] = originals(worst, "section reverted (page limit)"); sec_reverted.append(worst)
+        comp = check()
+    if fit_cut:
+        sc3.update(rescore(final, "7_score_fit", only=set(fit_cut)))
+    pages = {"limit": limit, "original": comp0, "rewritten": comp, "sections_reverted": sec_reverted, "fit_cut": fit_cut}
+    print(f"pages: main text ends on page {comp.get('end_page')} (original {comp0.get('end_page')}, limit {limit}); LaTeX errors {comp.get('errors')}", flush=True)
+
+    # outputs
+    fid3, dmiss3, dadd3 = checks(final)
+    remarks = problems(final, {**ver2, **{k: v for k, v in ver3.items() if k in edits}})
+    (out / "main_rewritten.tex").write_text(assemble(doc, final), encoding="utf-8")
+    (out / "sections_after_pass2.json").write_text(json.dumps(new, indent=1, ensure_ascii=False), encoding="utf-8")
+    (out / "sections_final.json").write_text(json.dumps(final, indent=1, ensure_ascii=False), encoding="utf-8")
+    (out / "flow_edits.json").write_text(json.dumps(dict(flow, rejected=rejected), indent=1, ensure_ascii=False), encoding="utf-8")
+    report(out, doc, prose, base, sc3, final, fid3, remarks, dmiss3, dadd3, plan, edits, rejected, total, todo, budget, sec_orig, words_pass2,
+           repaired, reverted, notes, pages, cycles, C, corpus)
+    compare_html(out, doc, prose, final, base, sc3)
+    log_cost(proj, out, "full run" if not a.sections else f"sections {a.sections}")
+
+
+def mean(xs):
+    xs = [x for x in xs if isinstance(x, (int, float))]
+    return round(sum(xs) / len(xs), 2) if xs else None
+
+
+def report(out, doc, prose, base, sc3, final, fid3, remarks, dmiss, dadd, plan, edits, rejected, total, todo, budget, sec_orig, words_pass2,
+           repaired, reverted, notes, pages, cycles=(), C=None, corpus=None):
+    order = [s["id"] for s in doc["sections"]]
+    score = lambda pid: sc3.get(pid) or base.get(pid, {})
+    L = [f"# Rewrite report ({dt.date.today():%d %b %Y})\n"]
+    after_words = sum(nwords(p["text"]) for sid in order for p in final[sid])
+    n_orig = sum(bool(p.get("orig")) for sid in order for p in final[sid])
+    L.append(f"- Paragraphs: {len(prose)} before, {sum(len(final[s]) for s in order)} after ({n_orig} of them in their original wording). Words: {total} before, {after_words} after.")
+    pg, p0 = pages["rewritten"], pages["original"]
+    verdict = "no limit given" if not pages["limit"] else "page check not available" if not pg.get("end_page") else "within the limit" if pg["end_page"] <= pages["limit"] else "**OVER THE LIMIT**"
+    L.append(f"- Pages: the main text ends on page {pg.get('end_page')} (original: {p0.get('end_page')}; limit {pages['limit']}): {verdict}. "
+             f"LaTeX errors {pg.get('errors')}, undefined references or citations {pg.get('undefined')}.")
+    if pages.get("fit_cut"):
+        L.append(f"- Shortened once more to fit the page limit: {', '.join(pages['fit_cut'])}.")
+    if pages["sections_reverted"]:
+        L.append(f"- Sections put back to the original to respect the page limit: {', '.join(pages['sections_reverted'])}.")
+    L.append(f"- Structural edits planned: {len(plan.get('structural_edits', []))}; repaired after the checks: {len(repaired)}; reverted to the original: {len(reverted)}; "
+             f"flow-pass edits kept: {len(edits)}, rejected: {len(rejected)}.")
+    L.append(f"- Document-level fidelity: missing {len(dmiss)} item(s), added {len(dadd)} item(s) (numbers, citations, references, labels, inline math, \\paragraph titles; "
+             "a symbol or cross-reference that the manuscript already uses does not count as added).")
+    for x in dmiss: L.append(f"  - missing: `{x[0]}` {x[1]}")
+    for x in dadd: L.append(f"  - added: `{x[0]}` {x[1]}")
+    L.append("\n## Sections\n\n| section | words before | budget | after the rewrite | final |\n| :- | -: | -: | -: | -: |")
+    for sid in todo:
+        fw = sum(nwords(p["text"]) for p in final[sid])
+        L.append(f"| {sid} | {sec_orig[sid]} | {budget[sid]} | {words_pass2[sid]} | {fw}{' (over budget)' if fw > budget[sid] else ''} |")
+    # mean scores
+    def avg_over(ids, get):
+        return {m: mean([get(i).get(m) for i in ids]) for m in METRICS}
+    fin_ids = [p["id"] for s in order for p in final[s]]
+    b, f = avg_over(list(prose), lambda i: base.get(i, {})), avg_over(fin_ids, score)
+    L.append("\n## Mean scores (1-5)\n\n| metric | before | after |\n| :- | -: | -: |")
+    for m in METRICS: L.append(f"| {m} | {b[m]} | {f[m]} |")
+    sb = LW.style_stats(list(prose.values())); sf = LW.style_stats([p["text"] for s in order for p in final[s]])
+    cs = (C or {}).get("CORPUS_STATS") or {}
+    L.append("\n## Computed style indicators\n\n| indicator | before | after | style corpus |\n| :- | -: | -: | -: |")
+    for k, lab in [("sent_mean", "mean sentence length (words)"), ("sent_sd", "spread of sentence length"), ("short_share", "share of sentences < 12 words"),
+                   ("connectors_per_100", "connectors per 100 words"), ("hedges_per_100", "hedges per 100 words"), ("ai_tells_per_1000", "machine-written tells per 1000 words")]:
+        L.append(f"| {lab} | {sb.get(k)} | {sf.get(k)} | {cs.get(k, '')} |")
+    L.append(f"\nStyle corpus: {corpus or 'none'}.")
+    if cycles:
+        L.append("\n## Reader critique cycles\n\n| cycle | flags | paragraphs revised | rejected by the checks | lost (outsider / referee / editor / stylist) |\n| -: | -: | -: | -: | :- |")
+        for c in cycles:
+            lo = c.get("lost", {})
+            L.append(f"| {c['cycle']} | {c['flags']} | {c.get('revised', 0)} | {c.get('rejected', 0)} | {' / '.join(str(lo.get(r, '')) for r in ('outsider', 'referee', 'editor', 'stylist'))} |")
+        last = cycles[-1]
+        L.append("\nThe paper's main claim, as each reader of the last cycle understood it:\n")
+        for r, cl in last.get("central_claim", {}).items():
+            L.append(f"- **{r}:** {cl}")
+        L.append("\nVerdicts of the last cycle:\n")
+        for r, v in last.get("verdicts", {}).items():
+            L.append(f"- **{r}:** {v}")
+    # paragraph table + flags
+    L.append("\n## Paragraphs\n\n| new | from | before (mean) | after (mean) | clarity | flow | flags | minor remarks |\n| :- | :- | -: | -: | :- | :- | :- | :- |")
+    flagged = []
+    for sid in order:
+        for p in final[sid]:
+            srcs = [x for x in p.get("sources", []) if x in prose]
+            sc = score(p["id"])
+            bm = mean([mean([base.get(x, {}).get(m) for m in METRICS]) for x in srcs])
+            am = mean([sc.get(m) for m in METRICS])
+            cl = f"{mean([base.get(x, {}).get('clarity') for x in srcs])} → {sc.get('clarity')}"
+            rd = f"{mean([base.get(x, {}).get('flow') for x in srcs])} → {sc.get('flow')}"
+            fl, minor = [], []
+            if p.get("orig"):
+                fl.append(f"original text ({p['orig']})")
+            for m in METRICS:
+                bv = mean([base.get(x, {}).get(m) for x in srcs]); av = sc.get(m)
+                if isinstance(bv, (int, float)) and isinstance(av, (int, float)) and av <= bv - 1:
+                    fl.append(f"{m} down")
+            for sev, d in remarks.get(p["id"], []):
+                (fl if sev == "major" else minor).append(d[:110].replace("|", "/"))
+            if p["id"] in rejected: minor.append(f"flow edit rejected ({rejected[p['id']][:60]})".replace("|", "/"))
+            if [x for x in fl if not x.startswith("original text")]: flagged.append(p["id"])
+            L.append(f"| {p['id']} | {', '.join(srcs) or 'new'} | {bm} | {am} | {cl} | {rd} | {' / '.join(fl)} | {' / '.join(minor)} |")
+    if reverted:
+        L.append("\n## Reverted to the original (a major problem survived the repair)\n")
+        for i, why in reverted.items(): L.append(f"- {i}: " + "; ".join(w[:200] for w in why))
+    if notes:
+        L.append("\n## Orchestrator notes\n")
+        L += [f"- {n}" for n in notes]
+    L.append(f"\n## Flagged: {len(flagged)} paragraph(s)\nA flagged paragraph has a score that fell by a point or a major remark left open; check it against the original in compare.html. "
+             "Minor remarks are the verifier's notes on wording (glosses, emphasis); they do not block.\n")
+    (out / "report.md").write_text("\n".join(L), encoding="utf-8")
+    (out / "scores_final.json").write_text(json.dumps(sc3, indent=1), encoding="utf-8")
+    print("\n".join(L[:9]), flush=True)
+
+
+def compare_html(out, doc, prose, final, base, sc3):
+    rows = []
+    for s in doc["sections"]:
+        rows.append(f"<h2>[{s['id']}] {html.escape(s['title'])}</h2>")
+        for p in final[s["id"]]:
+            srcs = [x for x in p.get("sources", []) if x in prose]
+            old = "\n\n".join(prose[x] for x in srcs)
+            sm = difflib.SequenceMatcher(None, old.split(), p["text"].split())
+            o, n = [], []
+            for op, i1, i2, j1, j2 in sm.get_opcodes():
+                a, b = " ".join(old.split()[i1:i2]), " ".join(p["text"].split()[j1:j2])
+                if op == "equal": o.append(html.escape(a)); n.append(html.escape(b))
+                else:
+                    if a: o.append(f"<del>{html.escape(a)}</del>")
+                    if b: n.append(f"<ins>{html.escape(b)}</ins>")
+            sc = sc3.get(p["id"]) or base.get(p["id"], {})
+            tag = f" · original text ({html.escape(p['orig'])})" if p.get("orig") else ""
+            why = f" · <i>{html.escape(p.get('changes') or '')}</i>" if p.get("changes") else ""
+            rows.append(f"<div class='pair'><div class='h'>{p['id']} ← {', '.join(srcs) or 'new'} · clarity {sc.get('clarity')} · flow {sc.get('flow')} · explanation {sc.get('explanation')} · voice {sc.get('voice')}{tag}{why}</div>"
+                        f"<div class='c'><div>{' '.join(o)}</div><div>{' '.join(n)}</div></div></div>")
+    page = ("<!doctype html><meta charset='utf-8'><title>Rewrite comparison</title><style>body{font:15px/1.5 Georgia,serif;max-width:1400px;margin:24px auto;padding:0 16px}"
+            ".c{display:grid;grid-template-columns:1fr 1fr;gap:18px}.pair{border-top:1px solid #ccc;padding:10px 0}.h{font:12px sans-serif;color:#666;margin-bottom:6px}"
+            "del{background:#fde2e2;text-decoration:line-through}ins{background:#dcf5dc;text-decoration:none}</style>"
+            "<h1>Original (left) vs rewritten (right)</h1>" + "".join(rows))
+    (out / "compare.html").write_text(page, encoding="utf-8")
+
+
+def log_cost(proj, out, what):
+    total = sum(c[2] for c in COSTS)
+    by = {}
+    for p, _, c, _ in COSTS: by[p] = by.get(p, 0) + c
+    line = (f"- {dt.datetime.now():%Y-%m-%d %H:%M} | rewrite v2 ({what}) | {len(COSTS)} agent calls | "
+            + ", ".join(f"{k} ${v:.2f}" for k, v in by.items()) + f" | total ${total:.2f} | output {out}")
+    with (proj / "log.md").open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    (out / "costs.json").write_text(json.dumps(COSTS, indent=1), encoding="utf-8")
+    print(line, flush=True)
+
+
+if __name__ == "__main__":
+    main()

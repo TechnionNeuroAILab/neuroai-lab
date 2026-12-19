@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""lab-run: run a neuroai-lab skill on a project with a fixed model and budget, and log the cost.
+
+    lab-run <evaluate|ideas|reasoning-chain|figure|literature|draft|retrofit|presubmit> [project_dir]
+            [--scope TEXT] [--budget USD] [--model ID] [--note TEXT] [--dry-run]
+    lab-run targets [targets_dir] [--projects-root DIR] [--scope TEXT] [...]
+    lab-run steer [project_dir] [--mode propose|act|decide] [...]      one project's next steps (project/steer/)
+    lab-run steer --all [steer_dir] [...]                               across the steered projects
+
+--scope narrows a run to part of the project (claim or hypothesis ids, a TARGET section, a file or a question);
+the skill then writes project/reviews/<date>_<skill>_<scope>.md and leaves the project's full report alone.
+Which skill to use when, for people and for orchestrating agents: SKILLS.md at the plugin root.
+
+`steer` writes only project/steer/ (its journal and plan.json), and in --mode decide also TARGET.md, project/CLAIMS.md
+and project/DECISIONS.md, after copying them to project/reviews/.pre-edit_<time>/ (removed again if nothing changed).
+`steer --all` works in the lab's steering folder: `steer/` next to the plugin clone (`~/neuroai-lab-steer` for a
+clone in the home folder). `steerctl`, in the research engine, wakes it again and again and runs its plans.
+
+`targets` works across projects, not in one: it reads every folder with a TARGET.md under --projects-root
+(default ~/projects) and writes only *.md files in targets_dir, by default `targets/` next to the plugin clone
+(`~/neuroai-lab-targets` when the clone sits directly in the home folder). The cost line goes to targets_dir/log.md.
+
+Runs `claude -p` in the project folder with the neuroai-lab plugin loaded. Writes are an allowlist per skill
+(reviews only for evaluate/ideas/reasoning-chain/presubmit; TARGET, project/, AGENTS, CLAUDE, log for retrofit); the file tools may not
+read secrets or data/ (figure also runs its own plotting scripts, which are not restricted); a retrofit first snapshots the root .md files into project/reviews/.pre-retrofit_<time>/. It then appends one line to the project's log.md with the model,
+tokens and $ cost reported by Claude Code. The agent can read the project, the plugin and the project template
+(a local project_template/ next to the plugin, or for retrofit a temporary clone of the GitHub template).
+"""
+import argparse, datetime as dt, json, os, pathlib, re, shutil, subprocess, sys, tempfile
+
+LAB = pathlib.Path(__file__).resolve().parent.parent          # the neuroai-lab plugin root
+sys.path.insert(0, str(LAB / "bin"))
+import labprofile  # noqa: E402  the lab profile: IDENTITY.md, STYLE.md (see bin/labprofile.py)
+# The project template (TARGET.md, AGENTS.md, project/CLAIMS.md, project/DECISIONS.md): a local copy next to the
+# plugin if there is one, otherwise lab-run clones the GitHub template for the run (see template_dir).
+LOCAL_TEMPLATE = LAB.parent / "project_template"
+TEMPLATE_REPOS = ["git@github.com:TechnionNeuroAILab/project_template.git",
+                  "https://github.com/TechnionNeuroAILab/project_template.git"]
+SKILLS = {
+    #             model                 effort    budget $  extra tools
+    # Raised 2026-11-18 by the PI; was sonnet/medium $1.50, fable/high $4, sonnet/medium $2, sonnet/high $2.
+    # Fable 5.1 -> 5.2 on 2026-12-08.
+    "evaluate":   ("claude-opus-5-5",   "high",   5.00, []),
+    # Added 2026-12-04: idea generation on Fable, after an Opus `evaluate`.
+    "ideas":      ("claude-fable-5-2",  "xhigh", 12.00, ["WebSearch"]),
+    # Added 2026-12-07: one plot per claim without a figure, from cited result files (writes project/figures/claims/ only).
+    "figure":     ("claude-opus-5-5",   "medium",  6.00, ["Bash(python3 project/figures/claims/*)", "Bash(mkdir -p project/figures/claims*)"]),
+    # Added 2026-12-07: real literature search (downloads only through bin/lab-fetch into project/literature/).
+    "literature": ("claude-opus-5-5",   "high",    8.00, ["WebSearch", "WebFetch", f"Bash({LAB}/bin/lab-fetch:*)"]),
+    # Added 2026-12-07: 4-page two-column letter from the claims / existing manuscript (compiles with bin/lab-latex).
+    "draft":      ("claude-fable-5-2",  "xhigh",  15.00, [f"Bash({LAB}/bin/lab-latex:*)"]),
+    "retrofit":   ("claude-opus-5-5",   "high",   6.00, []),
+    "presubmit":  ("claude-opus-5-5",   "xhigh",  6.00, []),
+    # Added 2026-12-10: reasoning chains from the TARGET question; audits claims against them (reviews only).
+    "reasoning-chain": ("claude-opus-5-5", "high", 5.00, []),
+    # Added 2026-12-10, in place of next-steps (retired; ideas covers it): new targets across the lab's projects.
+    "targets":    ("claude-fable-5-2",  "xhigh", 15.00, ["WebSearch"]),
+    # Added 2026-12-10: judges the last results and plans the next jobs toward the TARGET (project/steer/ only).
+    # 2026-12-10: Fable at the PI's request, to make the difficult calls.
+    "steer":      ("claude-fable-5-2",  "high",   5.00, []),
+}
+READ = ["Read", "Glob", "Grep", "Bash(git log:*)", "Bash(git status:*)", "Bash(ls:*)", "Bash(du:*)", "Bash(wc:*)"]
+# Writes are an allowlist (Edit rules also cover Write): anything not listed is refused in -p mode.
+WRITES = {
+    "evaluate":   ["Edit(project/reviews/**)"],
+    "ideas":      ["Edit(project/reviews/**)"],
+    "figure":     ["Edit(project/figures/claims/**)"],
+    "literature": ["Edit(project/literature/**)"],
+    "draft":      ["Edit(project/drafts/**)"],
+    "presubmit":  ["Edit(project/reviews/**)"],
+    "reasoning-chain": ["Edit(project/reviews/**)"],
+    "targets":    ["Edit(*.md)"],          # relative to the targets folder, which is the run's working folder
+    "steer":      ["Edit(project/steer/**)"],
+    "retrofit":   ["Edit(TARGET.md)", "Edit(*.retrofit-draft.md)", "Edit(project/**)", "Edit(AGENTS.md)",
+                   "Edit(CLAUDE.md)", "Edit(log.md)"],
+}
+# Never read secrets or raw data (data/ may be a symlink outside ~/projects).
+DENY = ["Read(.env)", "Read(**/.env)", "Read(**/key.txt)", "Read(**/*.pem)", "Read(data/**)", "Read(**/data/**)",
+        "Bash(rm:*)", "Bash(mv:*)", "Bash(git commit:*)", "Bash(git push:*)", "Bash(git checkout:*)", "Bash(git reset:*)"]
+SNAPSHOT = ["TARGET.md", "AGENTS.md", "CLAUDE.md", "README.md", "log.md"]   # copied before a retrofit, for diffing
+# steer --mode decide may also change these three (each change with its own DECISIONS row); they are copied first.
+DECIDE = ["TARGET.md", "project/CLAIMS.md", "project/DECISIONS.md"]
+STEER_LAB_WRITES = ["Edit(*.md)", "Edit(*.json)"]   # steer --all, relative to the steering folder
+
+
+# For `targets`: the lab's projects, the monitor's one-file summary of each (evaluate + ideas), and where to write.
+# On the TechNeuroAI platform (/etc/profile.d/techneuroai.sh sets these) the projects are the shared tree and the
+# plugin is a read-only copy, so every folder lab-run writes is the user's own; off it, the operator's layout as before.
+_HOME = pathlib.Path.home()
+_USER_STATE = _HOME / ".local" / "state" / "techneuroai"
+_PLUGIN_WRITABLE = os.access(LAB.parent, os.W_OK)
+PROJECTS_ROOT = pathlib.Path(os.environ.get("TECHNEUROAI_PROJECTS") or _HOME / "projects")
+SUMMARIES = pathlib.Path(os.environ.get("TECHNEUROAI_EVALUATIONS") or _HOME / ".local" / "state" / "elsc-monitor" / "evaluations")
+TARGETS_DIR = ((LAB.parent / "targets") if LAB.parent != _HOME and _PLUGIN_WRITABLE
+               else (_USER_STATE / "targets" if not _PLUGIN_WRITABLE else _HOME / "neuroai-lab-targets"))
+STEER_DIR = pathlib.Path(os.environ.get("TECHNEUROAI_STEER_LAB_DIR") or (
+    (LAB.parent / "steer") if LAB.parent != _HOME and _PLUGIN_WRITABLE
+    else (_USER_STATE / "steer-lab" if not _PLUGIN_WRITABLE else _HOME / "neuroai-lab-steer")))
+
+
+def steered_projects(steer_dir, root):
+    """For steer --all: the projects named in the steering folder's wake.json (written by steerctl); without one,
+    the projects that have a steering journal; without any, every project."""
+    projects = lab_projects(root)
+    try:
+        named = json.loads((pathlib.Path(steer_dir) / "wake.json").read_text(encoding="utf-8")).get("projects") or {}
+    except (OSError, ValueError, AttributeError):
+        named = {}
+    return ([p for p in projects if p.name in named] if named else
+            [p for p in projects if (p / "project" / "steer" / "journal.md").is_file()] or projects)
+
+
+def lab_projects(root):
+    """The lab's projects: folders under root that have a TARGET.md (archived ones left out)."""
+    root = pathlib.Path(root).expanduser().resolve()
+    return sorted(p for p in root.iterdir() if p.is_dir() and p.name != "archived_projects"
+                  and (p / "TARGET.md").is_file()) if root.is_dir() else []
+
+
+# Per-project model/effort pins (PI, 2026-12-12), read by run().
+PROJECT_MODELS = pathlib.Path.home() / ".config" / "neuroai-lab" / "project_models.json"
+
+
+# The research monitor's list of each project's current paper draft (PI, 7 Dec 2026): {project folder: PDF path}.
+MANUSCRIPTS = SUMMARIES / "manuscripts.json"
+
+
+def linked_manuscript(proj, given):
+    """The project's linked paper draft: (PDF, its LaTeX source if found next to it) or None."""
+    try:
+        table = json.loads(MANUSCRIPTS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    rel = table.get(pathlib.Path(given).absolute().name) or table.get(proj.name)
+    if not rel or not (proj / rel).is_file():
+        return None
+    pdf = proj / rel
+    tex = next((c for c in (pdf.with_suffix(".tex"), pdf.parent / "main.tex") if c.is_file()), None)
+    return pdf, tex
+
+
+def git_context(proj):
+    """Recent history of the project and of git repos nested up to 3 levels down (read-only, done here
+    so the agent needs no git permissions)."""
+    out = []
+    for g in sorted(proj.glob(".git")) + sorted(proj.glob("*/.git")) + sorted(proj.glob("*/*/.git")) + sorted(proj.glob("*/*/*/.git")):
+        repo = g.parent
+        r = subprocess.run(["git", "-C", str(repo), "log", "--date=short", "--format=%ad %s", "-25"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            out.append(f"### git log of {repo.relative_to(proj) if repo != proj else '.'}\n{r.stdout.strip()}")
+    return "\n\n".join(out) or "(no git history found)"
+
+
+def template_dir(skill, tmp):
+    """The project template the agent may read, and a note for the prompt. The local copy next to the plugin if
+    there is one; otherwise, for retrofit only (the one skill that copies the template), a shallow clone of the
+    GitHub template into tmp. (None, "") when there is neither."""
+    if LOCAL_TEMPLATE.is_dir():
+        return LOCAL_TEMPLATE, ""
+    if skill not in ("retrofit", "targets"):   # the two skills that write TARGET-shaped text
+        return None, ""
+    dest = tmp / "project_template"
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
+    for url in TEMPLATE_REPOS:
+        r = subprocess.run(["git", "clone", "--quiet", "--depth", "1", url, str(dest)], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+        if r.returncode == 0:
+            return dest / "template", " (a Copier template: TARGET.md is TARGET.md.jinja; leave the {{ }} fields blank)"
+        shutil.rmtree(dest, ignore_errors=True)
+    print("lab-run: could not clone TechnionNeuroAILab/project_template (no GitHub access?); "
+          "retrofit runs without the template files", file=sys.stderr)
+    return None, ""
+
+
+def changed_since(proj, snapshot):
+    """The DECIDE files that differ from their copies in snapshot (a file made or removed counts)."""
+    def content(path):
+        return path.read_bytes() if path.is_file() else None
+    return [f for f in DECIDE if content(proj / f) != content(snapshot / pathlib.Path(f).name)]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("skill", choices=SKILLS)
+    ap.add_argument("project", nargs="?", default=None, help="the project (default: here); for targets, the targets folder")
+    ap.add_argument("--projects-root", default=str(PROJECTS_ROOT), help="targets, steer --all: where the lab's projects are")
+    ap.add_argument("--mode", choices=("propose", "act", "decide"), default="propose",
+                    help="steer only: propose (default), act (steerctl runs the plan), decide (may also edit TARGET/CLAIMS/DECISIONS)")
+    ap.add_argument("--all", action="store_true", help="steer only: across the steered projects, in the steering folder")
+    ap.add_argument("--budget", type=float)
+    ap.add_argument("--model")
+    ap.add_argument("--note", default="", help="extra instruction appended to the prompt for this run")
+    ap.add_argument("--scope", default="", help="the part of the project this run is about (ids, a section, a file, a question)")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--profile", help="the lab profile folder (IDENTITY.md, STYLE.md); default: $NEUROAI_LAB_PROFILE, "
+                    "~/.config/neuroai-lab/profile, else the plugin's generic example")
+    ap.add_argument("--venue", help="draft only: venue card for the style corpus (default: read from TARGET.md section 5)")
+    ap.add_argument("--no-polish", action="store_true", help="draft only: skip the corpus-guided rewrite with reader critique after the draft")
+    a = ap.parse_intermixed_args()  # positional project may follow --all (Python 3.12 argparse)
+    with tempfile.TemporaryDirectory(prefix="lab-run-") as tmp:
+        sys.exit(run(a, pathlib.Path(tmp)))
+
+
+def run(a, tmp):
+    if a.skill != "steer" and (a.all or a.mode != "propose"):
+        print("lab-run: --all and --mode are for steer only", file=sys.stderr); return 2
+    lab_wide = a.skill == "targets" or (a.skill == "steer" and a.all)
+    if a.project is None:
+        a.project = str(TARGETS_DIR) if a.skill == "targets" else str(STEER_DIR) if lab_wide else "."
+    proj = pathlib.Path(a.project).expanduser().resolve()
+    if lab_wide:
+        projects = lab_projects(a.projects_root) if a.skill == "targets" else steered_projects(proj, a.projects_root)
+        if not projects:
+            print(f"lab-run: no folder with a TARGET.md under {a.projects_root}", file=sys.stderr); return 1
+    elif a.skill == "steer" and not (proj / "TARGET.md").is_file():
+        print(f"lab-run: {proj} has no TARGET.md; steer needs a project made from the lab template", file=sys.stderr)
+        return 1
+    model, effort, budget, extra = SKILLS[a.skill]
+    # Per-project override of every skill's model and effort (PI's choice, e.g. "all on Opus 5.5 high"), kept
+    # outside the projects so no skill can change it: ~/.config/neuroai-lab/project_models.json
+    # {"<folder>": {"model": "...", "effort": "...", "why": "...", "since": "YYYY-MM-DD"}}. An explicit --model wins.
+    if not lab_wide:
+        try:
+            pin = json.loads(PROJECT_MODELS.read_text(encoding="utf-8")).get(proj.name) or {}
+        except (OSError, ValueError, AttributeError):
+            pin = {}
+        model, effort = pin.get("model") or model, pin.get("effort") or effort
+    model, budget = a.model or model, a.budget or budget
+    now = dt.datetime.now()
+    template, template_note = template_dir(a.skill, tmp)
+    where = (f"across the lab's projects; write only in the targets folder {proj}" if a.skill == "targets"
+             else f"across the lab's steered projects (--all); write only in the steering folder {proj}" if lab_wide
+             else f"on this project ({proj})")
+    snapshot = None
+    if a.skill == "steer" and a.mode == "decide" and not lab_wide:
+        snapshot = proj / "project" / "reviews" / f".pre-edit_{now:%Y%m%d_%H%M}"
+    profile = labprofile.profile_dir(a.profile)
+    generic = (" This is the plugin's generic example profile, not a lab's own: say in the report that the identity "
+               "framing is generic." if labprofile.is_example(profile) else "")
+    prompt = (f"Run the neuroai-lab:{a.skill} skill {where}. Today is {now:%Y-%m-%d}. "
+              f"Lab profile: {profile} (identity: {labprofile.file('IDENTITY.md', a.profile)}; style: "
+              f"{labprofile.file('STYLE.md', a.profile)}).{generic} "
+              + (f"Project template: {template}/ (TARGET.md, AGENTS.md, project/CLAIMS.md, project/DECISIONS.md)"
+                 f"{template_note}. " if template else "")
+              + f"You were started by lab-run: do NOT append a cost line to log.md yourself. You run unattended: "
+              f"nobody can answer a question, so ask none; leave questions for the PI where the skill says, or at the "
+              f"end of your report. Shared conventions: {LAB}/SKILLS.md.\n\n"
+              f"Recent git history (collected by lab-run):\n{git_context(proj)}"
+              + (f"\n\nScope of this run: {a.scope}. Work on this part only"
+                 + (f", and name the report project/reviews/<date>_{a.skill}_<short slug of the scope>.md (see SKILLS.md)"
+                    if "Edit(project/reviews/**)" in WRITES[a.skill] else "") + "." if a.scope else "")
+              + (f"\n\nNote for this run: {a.note}" if a.note else ""))
+    if a.skill == "steer":
+        prompt += (f"\n\nMode: {a.mode}. " + {
+            "propose": "Write the journal and plan.json only; people decide what runs and what changes.",
+            "act": "steerctl will run your plan within its budget; changes to TARGET, CLAIMS and DECISIONS stay proposals.",
+            "decide": "steerctl will run your plan, and you may apply changes to TARGET.md, project/CLAIMS.md and "
+                      "project/DECISIONS.md as step 4 of the skill says. lab-run has copied the three files to "
+                      f"{snapshot.relative_to(proj) if snapshot else 'project/reviews/'}/ for this run."}[a.mode])
+    if lab_wide and a.skill == "steer":
+        prompt += (f"\n\nThe steered projects (read only; never data/): {', '.join(p.name for p in projects)}, "
+                   f"all under {pathlib.Path(a.projects_root).expanduser().resolve()}/."
+                   + (f" The research monitor's summaries: {SUMMARIES}/<folder>.json." if SUMMARIES.is_dir() else ""))
+    if a.skill == "targets":
+        prompt += (f"\n\nThe lab's projects (read only; never data/): {', '.join(p.name for p in projects)}, "
+                   f"all under {pathlib.Path(a.projects_root).expanduser().resolve()}/."
+                   + (f" The research monitor's summary of each project (its newest evaluate and ideas json): "
+                      f"{SUMMARIES}/<folder>.json." if SUMMARIES.is_dir() else
+                      " There are no monitor summaries here: use each project's newest reviews."))
+    corpus = venue = None
+    if a.skill == "draft" and not a.dry_run:
+        # the style corpus: 30 close open-access papers, the 10 best kept, a style profile and model paragraphs by function
+        venue = a.venue or detect_venue(proj)
+        link0 = linked_manuscript(proj, a.project)
+        cc = [sys.executable, str(LAB / "bin" / "lab-corpus"), str(proj), "--venue", venue] + (["--manuscript", str(link0[1])] if link0 and link0[1] else [])
+        rc = subprocess.run(cc, capture_output=True, text=True)
+        tail = [l for l in rc.stdout.strip().splitlines() if l.strip()]
+        corpus = pathlib.Path(tail[-1]) if tail and pathlib.Path(tail[-1]).is_dir() else None
+        print(f"style corpus ({venue}): {corpus or 'not built: ' + rc.stderr[-300:]}", flush=True)
+    if a.skill == "draft":
+        if corpus:
+            prompt += (f"\n\nStyle corpus for this draft (venue card '{venue}'): {corpus}/. Before writing, read style_profile.md and "
+                       "exemplars.jsonl there (step 4 of the skill): write every paragraph after the exemplars of its function and in the "
+                       "voice of the profile, never copying their words.")
+        link = linked_manuscript(proj, a.project)
+        if link:
+            pdf, tex = link
+            prompt += (f"\n\nLinked paper draft (the project's current manuscript, as linked on the research monitor): "
+                       f"PDF {pdf}" + (f", LaTeX source {tex}" if tex else ", no LaTeX source found next to it") +
+                       ". Start from this manuscript (step 2 of the skill); it is READ-ONLY: never edit, move or overwrite "
+                       "it or anything in its folder. The letter goes only into project/drafts/.")
+        else:
+            prompt += ("\n\nNo paper draft is linked for this project: use TARGET.md's "
+                       "'Manuscript:' line if there is one, otherwise search as the skill says.")
+    # each write rule both relative to the project and as an absolute path ("//abs/path"), so it matches
+    # however the agent spells the file path
+    rules = (STEER_LAB_WRITES if lab_wide and a.skill == "steer" else
+             WRITES[a.skill] + ([f"Edit({f})" for f in DECIDE] if snapshot else []))
+    writes = rules + [f"Edit(/{proj}/{r[5:-1]})" for r in rules]
+    # Only the plugin and the template are added: never the folder above the plugin (for a clone in ~ that is
+    # the whole home folder).
+    dirs = [str(LAB)] + ([str(profile)] if not str(profile).startswith(str(LAB)) else []) + ([str(template)] if template else [])
+    if lab_wide:   # each project folder (not the whole projects root) and the monitor's summaries
+        dirs += [str(p) for p in projects]
+    if (lab_wide or a.skill == "steer") and SUMMARIES.is_dir():
+        dirs += [str(SUMMARIES)]
+    cmd = ["claude", "-p", prompt, "--model", model, "--effort", effort, "--max-budget-usd", str(budget),
+           "--output-format", "json", "--plugin-dir", str(LAB), "--add-dir", *dirs,
+           "--allowedTools", *READ, *writes, *extra, "--disallowedTools", *DENY]
+    if a.dry_run:
+        print(json.dumps(cmd, indent=1)); return 0
+
+    proj.mkdir(parents=True, exist_ok=True)   # the targets folder may not exist yet
+    if a.skill == "retrofit":   # keep a copy of the root files so any change can be diffed or undone
+        snap = proj / "project" / "reviews" / f".pre-retrofit_{now:%Y%m%d_%H%M}"
+        snap.mkdir(parents=True, exist_ok=True)
+        for f in SNAPSHOT:
+            if (proj / f).is_file():
+                shutil.copy2(proj / f, snap / f)
+    if snapshot:   # steer --mode decide: keep the three files it may change, so every change can be diffed or undone
+        snapshot.mkdir(parents=True, exist_ok=True)
+        for f in DECIDE:
+            if (proj / f).is_file():
+                shutil.copy2(proj / f, snapshot / pathlib.Path(f).name)
+    env = {**os.environ, "NEUROAI_LAB": str(LAB), "NEUROAI_LAB_PROFILE": str(profile)}
+    r = subprocess.run(cmd, cwd=proj, env=env, capture_output=True, text=True)
+    if snapshot and not changed_since(proj, snapshot):
+        shutil.rmtree(snapshot, ignore_errors=True)   # nothing changed: no snapshot to keep
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        out = {}
+    u = out.get("usage", {})
+    tin = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+    tcache = u.get("cache_read_input_tokens", 0)
+    tout = u.get("output_tokens", 0)
+    cost = out.get("total_cost_usd")
+    status = out.get("subtype", "error" if r.returncode else "?")
+    models = ",".join(out.get("modelUsage", {}).keys()) or model
+    line = (f"- {now:%Y-%m-%d %H:%M} | {a.skill} | {models} | tokens in {tin/1e3:.0f}k (+{tcache/1e3:.0f}k cached) "
+            f"out {tout/1e3:.1f}k | cost ${cost:.2f} of ${budget:.2f} budget | {status}"
+            if cost is not None else
+            f"- {now:%Y-%m-%d %H:%M} | {a.skill} | {model} | cost unknown | run failed (exit {r.returncode})")
+    log = proj / "log.md"
+    with log.open("a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(line)
+    print(out.get("result", r.stderr[-2000:]))
+    if a.skill == "draft" and status == "success" and not a.no_polish:
+        # polish: the corpus-guided rewrite with blind-reader critique cycles, on the letter just written
+        drafts = sorted((proj / "project" / "drafts").glob(f"{now:%Y-%m-%d}*/main.tex"), key=lambda q: q.stat().st_mtime)
+        if drafts:
+            cmd2 = [sys.executable, str(LAB / "bin" / "lab-rewrite"), str(proj), "--manuscript", str(drafts[-1]), "--venue", venue or "plos_cb",
+                    "--run", "--cycles", "2"] + (["--corpus", str(corpus)] if corpus else [])
+            print("polishing the draft:", " ".join(cmd2), flush=True)
+            r2 = subprocess.run(cmd2, cwd=proj, capture_output=True, text=True)
+            print(r2.stdout[-3000:], r2.stderr[-1000:])
+    return 0 if status == "success" else 1
+
+
+VENUE_NAMES = [(r"PLOS\s*(Comput|CB)", "plos_cb"), (r"PRX\s*Life", "prxlife"), (r"NeurIPS|Neural Information Processing", "neurips"),
+               (r"CogSci|Cognitive Science Society", "cogsci")]
+
+
+def detect_venue(proj):
+    """The venue card named in TARGET.md section 5 (target venue); plos_cb when none is recognised."""
+    t = (proj / "TARGET.md").read_text(encoding="utf-8") if (proj / "TARGET.md").exists() else ""
+    m = re.search(r"##\s*5\.?[^\n]*\n(.*?)(\n##\s|\Z)", t, re.S)
+    sec = m.group(1) if m else t
+    for pat, card in VENUE_NAMES:
+        if re.search(pat, sec, re.I):
+            return card
+    return "plos_cb"
+
+
+if __name__ == "__main__":
+    main()

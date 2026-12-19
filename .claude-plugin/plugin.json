@@ -1,0 +1,9 @@
+{
+  "name": "neuroai-lab",
+  "version": "0.7.0",
+  "description": "Research-project skills for Claude Code: evaluate, ideas, literature, gap, figure, draft, rewrite, style-corpus, presubmit, retrofit, reasoning-chain, targets, steer, swarm. Lab identity and style come from a private lab profile.",
+  "author": {
+    "name": "Stefano Recanatesi (Technion Neuro-AI Lab)"
+  },
+  "repository": "https://github.com/TechnionNeuroAILab/neuroai-lab"
+}

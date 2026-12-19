@@ -1,0 +1,16 @@
+{
+  "name": "neuroai-lab",
+  "owner": {
+    "name": "Technion Neuro-AI Lab"
+  },
+  "metadata": {
+    "description": "The neuroai-lab Claude Code plugin (Technion Neuro-AI Lab)."
+  },
+  "plugins": [
+    {
+      "name": "neuroai-lab",
+      "source": "./",
+      "description": "Research-project skills for Claude Code: evaluate, ideas, literature, gap, figure, draft, rewrite, style-corpus, presubmit, retrofit, reasoning-chain, targets, steer, swarm. Lab identity and style come from a private lab profile."
+    }
+  ]
+}

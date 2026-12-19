@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""new-project: create a new lab project from the lab's Copier template (TechnionNeuroAILab/project_template).
+
+    new-project <folder_name> --title "Project title" [--owners "Name, Name"] [--dest DIR] [--template SRC]
+    new-project <folder_name> --target DRAFT.TARGET.md [--title ...] [--owners ...]
+
+--target starts the project from a draft written by the `targets` skill: TARGET.md sections 1-10 come from the
+draft (the title too, unless --title is given), the draft is kept in project/reviews/, and DECISIONS.md records
+that the TARGET is a proposal for the PI to confirm.
+
+Creates <dest>/<folder_name> (dest: the current folder by default) with `copier copy`, filling in the title,
+the owners (the PI, $NEUROAI_LAB_PI, is added if missing) and today's date. The template writes the first log.md and DECISIONS.md
+entries. It refuses to overwrite an existing folder. No git init (do it yourself if you want one).
+
+Needs copier (`pipx install copier`, or uv: it is then run with `uvx copier`) and read access to the template
+repository on GitHub (SSH key or `gh auth login`). --template takes any Copier source, e.g. a local clone.
+"""
+import argparse, datetime as dt, os, pathlib, re, shutil, subprocess, sys
+
+PI = os.environ.get("NEUROAI_LAB_PI", "").strip()   # the lab PI, added to every project's owners when set
+TEMPLATE_REPOS = ([os.environ["NEUROAI_PROJECT_TEMPLATE"]] if os.environ.get("NEUROAI_PROJECT_TEMPLATE") else
+                  ["git@github.com:TechnionNeuroAILab/project_template.git",
+                   "https://github.com/TechnionNeuroAILab/project_template.git"])
+
+
+def copier_cmd():
+    if shutil.which("copier"):
+        return ["copier"]
+    if shutil.which("uvx"):
+        return ["uvx", "copier"]
+    if shutil.which("pipx"):
+        return ["pipx", "run", "copier"]
+    sys.exit("new-project: copier is not installed. Install it with `pipx install copier` (or `pip install copier`).")
+
+
+def reachable(src):
+    """True if git can read the template repository without asking for a password."""
+    if not src.startswith(("git@", "https://")):
+        return True
+    env = {"GIT_TERMINAL_PROMPT": "0", "GIT_SSH_COMMAND": "ssh -o BatchMode=yes"}
+    r = subprocess.run(["git", "ls-remote", "--heads", src], env={**os.environ, **env},
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    return r.returncode == 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("name")
+    ap.add_argument("--title", help="required unless --target gives one")
+    ap.add_argument("--target", help="a TARGET draft from the targets skill (<date>_<slug>.TARGET.md)")
+    ap.add_argument("--owners", default="", help="comma separated; the PI is added if missing")
+    ap.add_argument("--dest", default=".", help="parent folder of the new project (default: current folder)")
+    ap.add_argument("--template", help="Copier source (default: the lab template on GitHub)")
+    a = ap.parse_args()
+
+    draft = None
+    if a.target:
+        draft = pathlib.Path(a.target).expanduser().read_text(encoding="utf-8")
+        if "## 1." not in draft:
+            sys.exit(f"refusing: {a.target} has no '## 1.' section; it is not a TARGET draft")
+        found = re.search(r"^# TARGET:\s*(.+)$", draft, re.M)
+        a.title = a.title or (found.group(1).strip() if found else None)
+    if not a.title:
+        sys.exit("new-project: give --title (or a --target draft that starts with '# TARGET: <title>')")
+    if "/" in a.name or a.name.startswith("."):
+        sys.exit("folder name must be a plain name, e.g. my_new_project")
+    target = pathlib.Path(a.dest).expanduser().resolve() / a.name
+    if "archived_projects" in target.parts:
+        sys.exit("refusing: archived_projects is off limits")
+    if target.exists():
+        sys.exit(f"refusing: {target} already exists (use `lab-run retrofit` for an existing project)")
+
+    if a.template:
+        src = a.template
+    else:
+        src = next((s for s in TEMPLATE_REPOS if reachable(s)), None)
+        if not src:
+            sys.exit("new-project: cannot read github.com/TechnionNeuroAILab/project_template. Ask the PI for access "
+                     "to the TechnionNeuroAILab organisation, then set up an SSH key or run `gh auth login`.")
+
+    names = [x.strip() for x in a.owners.split(",") if x.strip()]
+    if PI and PI not in names:
+        names.append(PI)
+    owners = ", ".join(names)
+    today = dt.date.today().isoformat()
+    cmd = copier_cmd() + ["copy", "--trust", "--defaults", "--data", f"title={a.title}", "--data", f"owners={owners}",
+                          "--data", f"created={today}", src, str(target)]
+    r = subprocess.run(cmd)
+    if r.returncode:
+        sys.exit(f"new-project: copier failed (exit {r.returncode}); nothing else was done")
+    if draft:
+        fill_from_draft(target, draft, pathlib.Path(a.target).expanduser(), today)
+        print(f"\ncreated {target} with TARGET.md sections 1-10 from {a.target}\nnext: read and confirm TARGET.md "
+              f"(DECISIONS.md marks it a proposal), then `lab-run evaluate {target}`")
+        return
+    print(f"\ncreated {target}\nnext: open it in Claude Code (accept the neuroai-lab plugin), fill TARGET.md sections 1-5, "
+          f"then `lab-run evaluate {target}`")
+
+
+def fill_from_draft(target, draft, source, today):
+    """TARGET.md keeps the template's header (title, owners, dates) and takes sections 1-10 from the draft."""
+    tgt = target / "TARGET.md"
+    body = tgt.read_text(encoding="utf-8")
+    if "## 1." not in body:
+        print(f"new-project: the template's TARGET.md has no '## 1.' section; left as it is", file=sys.stderr)
+        return
+    tgt.write_text(body[:body.index("## 1.")] + draft[draft.index("## 1."):].rstrip() + "\n", encoding="utf-8")
+    reviews = target / "project" / "reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, reviews / f"{today}_target-draft.md")
+    decisions = target / "project" / "DECISIONS.md"
+    if decisions.is_file():
+        text = decisions.read_text(encoding="utf-8")
+        row = (f"| {today} | TARGET §1-§10 filled from the targets draft {source.name} (copy in project/reviews/); "
+               f"a proposal until the PI confirms or edits it | new project from a lab-wide target | "
+               f"neuroai-lab targets (proposal) | TARGET §1-§10 |\n")
+        decisions.write_text(text + ("" if text.endswith("\n") else "\n") + row, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

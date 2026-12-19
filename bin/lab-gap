@@ -1,0 +1,832 @@
+#!/usr/bin/env python3
+"""lab-gap: hypothesis-level gap and novelty evaluation with a map of the project's hypotheses among the literature's
+(neuroai-lab skill "gap").
+
+    lab-gap <project_dir> [--level hypotheses|claims] [--only H2c,H2d] [--cutoff YYYY-MM-DD] [--out DIR] [--no-checker]
+
+Units: the project's hypotheses (TARGET.md section 3; the human-readable layer), or with --level claims the rows of
+project/CLAIMS.md. Everything else is the same at both levels.
+
+1. Decompose (agent): each hypothesis gets a plain-language gist in the field's words, its aspects marked core or
+   peripheral, three search queries, and the abstract of the paper that would scoop it with a query for that paper.
+2. Retrieve (code): OpenAlex for every query; a local embedding model ranks the candidates by closeness to each gist.
+3. Rerank (agent per hypothesis): relevance 0-3 among the 25 closest; the best six with relevance >= 2 form its close set.
+4. Read (code + agent per paper): full text (Europe PMC XML, else open PDF, else the abstract); an agent states each
+   paper's own hypotheses (1-3) in the same gist form, each with a verbatim quote.
+5. Judge (agent per hypothesis): coverage of every aspect by the close papers (1-5) with verbatim quotes, which code
+   checks against the papers' text. Verdict by rule: a core aspect covered >= 4 by a verified quote -> filled; 3 ->
+   partly filled; otherwise open; thin retrieval -> unverified (never "novel" by default).
+6. Checker (a different model, fresh context): for every open or partly filled hypothesis, new adversarial queries in
+   other vocabularies; anything relevant it finds is read and judged, and the verdict can only go down.
+7. Map: every hypothesis (the project's and the papers') is embedded; novelty = 1 - similarity to the closest earlier
+   hypothesis (for the project's: any hypothesis in the literature found); impact = "how much would it change the field
+   if true" (0-1), rated blind by one agent for all hypotheses alike. Panel A: novelty x impact, each project hypothesis
+   linked to its three nearest; panel B: a map where distance is dissimilarity (classical multidimensional scaling of
+   the embedding distances; or, by default, t-SNE seeded from it, which keeps nearest neighbours). PNG/SVG and an HTML page with a tooltip on every point.
+8. Narratives (agent): among the project's own items on the best novelty x impact fronts (not filled), 2-4 possible
+   messages of a paper, each through 2-4 of them in order, with what in CLAIMS.md supports each step and what is still
+   missing (narratives.json; panel C of the map).
+9. Regions (code + agent): k-means on panel B's coordinates, each region named in 2-4 words (regions.json).
+Outputs: project/reviews/<date>_gap[_claims].md (with the json block of SKILLS.md) and project/reviews/gap/<date>[_claims]/
+(gap_map.png/.svg/.html, data.json, papers/). Nothing else in the project changes.
+"""
+import argparse, concurrent.futures as cf, datetime as dt, difflib, html, importlib.machinery, json, math, pathlib, re, statistics, sys, time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import labwrite as LW  # noqa: E402
+
+LAB = pathlib.Path(__file__).resolve().parent.parent
+PROMPTS = LAB / "skills" / "gap" / "prompts"
+CORPUS = importlib.machinery.SourceFileLoader("labcorpus", str(LAB / "bin" / "lab-corpus")).load_module()
+SPECS = {
+    "decompose": ("claude-opus-5-5", "high", 4.00),
+    "rerank":    ("claude-sonnet-5-5", "medium", 1.00),
+    "extract":   ("claude-sonnet-5-5", "medium", 1.00),
+    "judge":     ("claude-opus-5-5", "high", 4.00),
+    "impact":    ("claude-opus-5-5", "high", 4.00),
+    "impact_b":  ("claude-sonnet-5-5", "high", 2.00),
+    "checker":   ("claude-fable-5-2", "high", 2.00),
+    "label":     ("claude-sonnet-5-5", "low", 0.50),
+    "narrative": ("claude-opus-5-5", "high", 2.00),
+}
+spec = lambda p: SPECS[p] + (p,)
+EMBED_MODEL = "BAAI/bge-base-en-v1.5"
+
+
+# ----------------------------------------------------------------------------- project items
+def split_row(line):
+    """Cells of one Markdown table row. A cell may hold an escaped \\| or a bare |x| (an absolute value): only a | with
+    a space on both sides separates cells, unless the row is written without spaces at all."""
+    body = line.strip().strip("|")
+    cells = re.split(r"(?<!\\)(?<=\s)\|(?=\s)", body)
+    if len(cells) == 1:
+        cells = re.split(r"(?<!\\)\|", body)
+    return [c.strip().replace("\\|", "|") for c in cells]
+
+
+def table_rows(text, first_col):
+    rows = []
+    for line in text.splitlines():
+        if re.match(rf"\|\s*{first_col}", line):
+            rows.append(split_row(line))
+    return rows
+
+
+CLAIM_GONE = re.compile(r"^\W*(dropped|withdrawn|retired|split|superseded|merged)\b", re.I)
+CLAIM_LEVEL = {"solid": "solid", "theorem": "solid", "analytic": "solid", "preliminary": "preliminary", "suggestive": "preliminary",
+               "weakened": "weakened", "null": "weakened", "blocked": "blocked", "idea": "idea", "pending": "idea", "planned": "idea", "open": "idea"}
+
+
+def project_claims(proj):
+    """Every live row of project/CLAIMS.md: id, text, the hypotheses its third column names (all of them), status, and a
+    level (solid, preliminary, weakened, blocked, idea) from the status's first words. Dropped, split or retired rows are left out."""
+    f = proj / "project" / "CLAIMS.md"
+    if not f.exists():
+        return []
+    out = []
+    for r in table_rows(f.read_text(encoding="utf-8"), r"C\d+[a-z]?\s*\|"):
+        if len(r) < 5 or CLAIM_GONE.search(r[4]):
+            continue
+        words = re.findall(r"[a-z][a-z-]*", r[4].lower())[:3]
+        level = next((CLAIM_LEVEL[w] for w in words if w in CLAIM_LEVEL), "preliminary" if words else "idea")
+        out.append({"id": r[0], "text": LW.plain(r[1]), "hyps": list(dict.fromkeys(re.findall(r"\b(H\d+[a-z]?|R)\b", r[2]))),
+                    "status": LW.plain(r[4])[:160], "level": level})
+    return out
+
+
+def project_items(proj, level, only):
+    if level == "hypotheses":
+        t = (proj / "TARGET.md").read_text(encoding="utf-8")
+        m = re.search(r"^##\s*3\.[^\n]*\n(.*?)(?=^##\s|\Z)", t, re.M | re.S)
+        rows = table_rows(m.group(1) if m else t, r"(H\d+\w*|R\b)")
+        items = [{"id": r[0], "text": r[1], "falsifier": r[2] if len(r) > 2 else "", "competitor": r[3] if len(r) > 3 else "",
+                  "status": r[4] if len(r) > 4 else ""} for r in rows if len(r) > 1 and len(r[1].split()) > 6]
+    else:
+        t = (proj / "project" / "CLAIMS.md").read_text(encoding="utf-8")
+        rows = table_rows(t, r"C\d+")
+        items = [{"id": r[0], "text": r[1], "hypothesis": r[2] if len(r) > 2 else "", "status": r[4] if len(r) > 4 else ""}
+                 for r in rows if len(r) > 1 and len(r[1].split()) > 6]
+    items = [i for i in items if not CLAIM_GONE.search(i.get("status", ""))]   # only a status that starts "split", "dropped", ...
+    if only:
+        keep = set(only.split(","))
+        items = [i for i in items if i["id"] in keep]
+    return items
+
+
+# ----------------------------------------------------------------------------- embeddings
+_EMB = {}
+
+
+def embed(texts):
+    import torch
+    from transformers import AutoModel, AutoTokenizer
+    if "m" not in _EMB:
+        _EMB["t"] = AutoTokenizer.from_pretrained(EMBED_MODEL)
+        _EMB["m"] = AutoModel.from_pretrained(EMBED_MODEL).eval()
+        _EMB["dev"] = "cuda" if torch.cuda.is_available() else "cpu"
+        _EMB["m"].to(_EMB["dev"])
+    out = []
+    with torch.no_grad():
+        for i in range(0, len(texts), 32):
+            b = _EMB["t"](texts[i:i + 32], padding=True, truncation=True, max_length=384, return_tensors="pt").to(_EMB["dev"])
+            v = _EMB["m"](**b).last_hidden_state[:, 0]
+            out.append(torch.nn.functional.normalize(v, dim=-1).cpu())
+    import numpy as np
+    return np.concatenate([o.numpy() for o in out]) if out else np.zeros((0, 768))
+
+
+# ----------------------------------------------------------------------------- quotes
+def norm_text(t):
+    return re.sub(r"[^a-z0-9]+", " ", LW.plain(t).lower()).strip()
+
+
+def quote_found(quote, text):
+    """A quote counts as verified when (after normalising case, punctuation and LaTeX) it occurs in the paper's text,
+    or a window of the text matches it with similarity >= 0.9."""
+    q, t = norm_text(quote), norm_text(text)
+    if len(q) < 15:
+        return False
+    if q in t:
+        return True
+    head = q[:30]
+    for m in re.finditer(re.escape(head[:15]), t):
+        win = t[m.start():m.start() + len(q) + 20]
+        if difflib.SequenceMatcher(None, q, win[:len(q)]).ratio() >= 0.9:
+            return True
+    return False
+
+
+# ----------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("project")
+    ap.add_argument("--level", choices=("hypotheses", "claims"), default="hypotheses")
+    ap.add_argument("--only", help="comma-separated ids, e.g. H2c,H2d")
+    ap.add_argument("--cutoff", help="ignore literature published after this date (calibration runs)")
+    ap.add_argument("--out")
+    ap.add_argument("--no-checker", action="store_true")
+    ap.add_argument("--per-item", type=int, default=6, help="papers in each hypothesis's close set")
+    ap.add_argument("--layout", choices=("tsne", "mds"), default="tsne", help="similarity map: tsne keeps nearest neighbours, mds keeps overall distances")
+    ap.add_argument("--redraw", help="a gap run folder: recompute the layout and the regions and redraw the map from its data.json (one naming call)")
+    ap.add_argument("--rescore", help="a gap run folder: re-rate impact on the 0-1 scale, add labels, narratives and named regions, redraw (up to 6 agent calls, cached when unchanged; data.json is kept as data.before-rescore.json)")
+    ap.add_argument("--labels", help="a gap run folder: add the one-line label of every point (labels.json, one agent call) to a run made before labels existed")
+    a = ap.parse_args()
+    proj = pathlib.Path(a.project).resolve()
+    if a.rescore:
+        out = pathlib.Path(a.rescore).resolve()
+        data = json.loads((out / "data.json").read_text(encoding="utf-8"))
+        keep = out / "data.before-rescore.json"
+        if not keep.exists():
+            keep.write_text((out / "data.json").read_text(encoding="utf-8"), encoding="utf-8")
+        unit = "hypothesis" if data.get("level", "hypotheses") == "hypotheses" else "claim (a finding)"
+        rate_impact(out, data["points"], unit, "6_impact_01")
+        data["impact_scale"] = "0-1"
+        data["impact_vs_citations_spearman"] = impact_check(data["points"])
+        labels(out, data["points"], data.get("level", "hypotheses"))
+        narratives(proj, out, data)
+        regions(out, data)
+        (out / "data.json").write_text(json.dumps(data, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
+        draw(out, data)
+        print(f"rescored: impact 0-1 (vs citations {data['impact_vs_citations_spearman']}), {len(data.get('narratives', []))} narratives, map redrawn (${LW.total_cost():.2f}). "
+              f"The report .md still shows the old impact; the run's data.json and map are current.")
+        return
+    if a.labels:
+        out = pathlib.Path(a.labels).resolve()
+        data = json.loads((out / "data.json").read_text(encoding="utf-8"))
+        got = labels(out, data["points"], data.get("level", "hypotheses"))
+        print(f"labels: {len(got)} of {len(data['points'])} points -> {out / 'labels.json'} (${LW.total_cost():.2f})"); return
+    if a.redraw:
+        import numpy as np
+        out = pathlib.Path(a.redraw).resolve()
+        data = json.loads((out / "data.json").read_text(encoding="utf-8"))
+        E = embed([p["gist"] for p in data["points"]])
+        xy, data["map_rank_corr"], data["neighbours_kept"] = layout(np.clip(1 - E @ E.T, 0, 2), [b for b, q in enumerate(data["points"]) if q["kind"] == "project"], a.layout)
+        data["layout"] = a.layout
+        for p, (x, y) in zip(data["points"], xy):
+            p["mx"], p["my"] = float(x), float(y)
+        regions(out, data)   # the layout moved: the regions are recomputed (one naming call, cached when unchanged)
+        (out / "data.json").write_text(json.dumps(data, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
+        draw(out, data)
+        print(f"redrawn: distance rank corr. {data["map_rank_corr"]}, neighbours kept {data['neighbours_kept']}"); return
+    today = dt.date.today().isoformat()
+    tag = "" if a.level == "hypotheses" else "_claims"
+    out = pathlib.Path(a.out).resolve() if a.out else proj / "project" / "reviews" / "gap" / f"{today}{tag}"
+    (out / "papers").mkdir(parents=True, exist_ok=True)
+    items = project_items(proj, a.level, a.only)
+    if not items:
+        sys.exit("no hypotheses found (TARGET.md section 3 table)" if a.level == "hypotheses" else "no claims found in CLAIMS.md")
+    print(f"{len(items)} {a.level}: {', '.join(i['id'] for i in items)}", flush=True)
+    target = (proj / "TARGET.md").read_text(encoding="utf-8")[:6000] if (proj / "TARGET.md").exists() else ""
+    unit = "hypothesis" if a.level == "hypotheses" else "claim (a finding)"
+
+    # 1. decompose
+    lst = "\n\n".join(f"[{i['id']}] {i['text']}" + (f"\nFalsifier: {i['falsifier']}\nCompeting: {i['competitor']}" if i.get("falsifier") else "")
+                      for i in items)
+    dec = LW.call(spec("decompose"), LW.fill(PROMPTS / "decompose.md", UNIT=unit, INPUTS=f"## PROJECT TARGET (context)\n{target}\n\n## ITEMS\n{lst}"),
+                  "1_decompose", out)
+    D = {d["id"]: d for d in dec.get("items", []) if d.get("id")}
+    for i in items:
+        i.update({k: D.get(i["id"], {}).get(k) for k in ("gist", "aspects", "queries", "scoop_query", "scoop_abstract")})
+        i["gist"] = i["gist"] or LW.plain(i["text"])[:300]
+    print("decomposed", flush=True)
+
+    # 2. retrieve and prefilter by embeddings
+    filt = f"to_publication_date:{a.cutoff}" if a.cutoff else ""
+    pool = {}
+    for i in items:
+        for q in (i.get("queries") or [])[:3] + ([i["scoop_query"]] if i.get("scoop_query") else []):
+            for w in CORPUS.openalex(q, filt, per_page=25):
+                c = CORPUS.candidate(w, "")
+                if c["title"] and len(c["abstract"].split()) > 40:
+                    pool.setdefault(c["id"], c)
+            time.sleep(0.2)
+    cands = list(pool.values())
+    print(f"retrieved {len(cands)} candidates", flush=True)
+    import numpy as np
+    ce = embed([f"{c['title']}. {c['abstract']}" for c in cands])
+    ie = embed([i["gist"] for i in items])
+    sims = ie @ ce.T
+
+    # 3. rerank per item
+    def rerank(k):
+        i = items[k]
+        top = np.argsort(-sims[k])[:25]
+        body = "\n\n".join(f"[{cands[j]['id']}] {cands[j]['title']} ({cands[j]['venue']}, {cands[j]['year']})\n{' '.join(cands[j]['abstract'].split()[:110])}" for j in top)
+        try:
+            r = LW.call(spec("rerank"), LW.fill(PROMPTS / "rerank.md", UNIT=unit, INPUTS=f"## {unit.upper()} [{i['id']}]\n{i['text']}\nGist: {i['gist']}\n\n## CANDIDATES\n{body}"),
+                        f"2_rerank_{i['id']}", out)
+        except RuntimeError:
+            return i["id"], []
+        rel = {x.get("id"): x.get("relevance", 0) for x in r.get("candidates", []) if isinstance(x, dict)}
+        best = sorted([cands[j]["id"] for j in top if rel.get(cands[j]["id"], 0) >= 2], key=lambda x: -rel[x])[:a.per_item]
+        return i["id"], [(x, rel[x]) for x in best]
+    close = {}
+    with cf.ThreadPoolExecutor(6) as ex:
+        for iid, best in ex.map(rerank, range(len(items))):
+            close[iid] = best
+    need = sorted({x for v in close.values() for x, _ in v})
+    print(f"close sets: {', '.join(f'{k} {len(v)}' for k, v in close.items())}; {len(need)} papers to read", flush=True)
+
+    # 4. read and extract each paper's hypotheses
+    def read(pid):
+        c = pool[pid]
+        f = out / "papers" / f"{pid}.json"
+        if f.exists():
+            return json.loads(f.read_text())
+        secs, how = CORPUS.fetch_text(c)
+        if not secs:
+            secs, how = [{"title": "Abstract", "paragraphs": [c["abstract"]]}], "abstract only"
+        d = {"meta": c, "source": how, "sections": secs}
+        f.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        return d
+    papers = {}
+    with cf.ThreadPoolExecutor(6) as ex:
+        for pid, d in zip(need, ex.map(read, need)):
+            papers[pid] = d
+    def extract(pid):
+        d = papers[pid]
+        body = []
+        for s in d["sections"]:
+            if CORPUS.norm_section(s["title"]) in ("abstract", "introduction", "result", "discussion", "conclusion", "other"):
+                body += [f"[{s['title'][:40]}] {p}" for p in s["paragraphs"]]
+        txt = "\n\n".join(body)
+        words = txt.split()
+        if len(words) > 7000:
+            txt = " ".join(words[:7000])
+        try:
+            r = LW.call(spec("extract"), LW.fill(PROMPTS / "extract.md", UNIT=unit, INPUTS=f"## PAPER\n{d['meta']['title']} ({d['meta']['venue']}, {d['meta']['year']})\n\n{txt}"),
+                        f"3_extract_{pid}", out)
+        except RuntimeError:
+            return pid, []
+        full = " ".join(p for s in d["sections"] for p in s["paragraphs"])
+        hs = []
+        for h in r.get("hypotheses", [])[:3]:
+            if isinstance(h, dict) and h.get("gist"):
+                hs.append(dict(h, quote_ok=quote_found(h.get("quote", ""), full)))
+        return pid, hs
+    with cf.ThreadPoolExecutor(6) as ex:
+        for pid, hs in ex.map(extract, need):
+            papers[pid]["hypotheses"] = hs
+    print(f"extracted {sum(len(papers[p].get('hypotheses', [])) for p in need)} paper {a.level}", flush=True)
+
+    # 5. judge each item against its close set
+    def excerpts(pid, gist_vec, k=4):
+        paras = [p for s in papers[pid]["sections"] for p in s["paragraphs"]]
+        if len(paras) <= k:
+            return paras
+        pe = embed(paras)
+        return [paras[j] for j in np.argsort(-(pe @ gist_vec))[:k]]
+    def judge(k, extra=None, label="4_judge"):
+        i = items[k]
+        ids = [x for x, _ in close[i["id"]]] + (extra or [])
+        blocks = []
+        for pid in ids:
+            m = papers[pid]["meta"]
+            hs = "\n".join(f"  - {h['gist']}" for h in papers[pid].get("hypotheses", []))
+            ex = "\n".join(f"  > {e}" for e in excerpts(pid, ie[k]))
+            blocks.append(f"### [{pid}] {m['title']} ({m['venue']}, {m['year']}; text: {papers[pid]['source']})\nIts {a.level}:\n{hs}\nExcerpts:\n{ex}")
+        asp = "\n".join(f"  {n}. [{'core' if x.get('core') else 'peripheral'}] {x.get('text')}" for n, x in enumerate(i.get("aspects") or [], 1))
+        inp = (f"## {unit.upper()} [{i['id']}]\n{i['text']}\nGist: {i['gist']}\nAspects:\n{asp}\n\n## CLOSE PAPERS\n" + "\n\n".join(blocks)) if blocks else \
+              f"## {unit.upper()} [{i['id']}]\n{i['text']}\nGist: {i['gist']}\nAspects:\n{asp}\n\n## CLOSE PAPERS\n(none found)"
+        try:
+            return LW.call(spec("judge"), LW.fill(PROMPTS / "judge.md", UNIT=unit, INPUTS=inp), f"{label}_{i['id']}", out)
+        except RuntimeError:
+            return {}
+    def verdict(i, j):
+        """Verdict by rule from the aspect coverages whose quotes are verified."""
+        asp = i.get("aspects") or []
+        full = {pid: " ".join(p for s in papers[pid]["sections"] for p in s["paragraphs"]) for pid in papers}
+        rows = []
+        for r in j.get("aspects", []) or []:
+            if not isinstance(r, dict):
+                continue
+            n = r.get("aspect")
+            core = bool(asp[n - 1].get("core")) if isinstance(n, int) and 0 < n <= len(asp) else True
+            ok = bool(r.get("paper") in full and quote_found(r.get("quote", ""), full[r["paper"]]))
+            rows.append(dict(r, core=core, quote_ok=ok))
+        cov_core = [r.get("coverage", 1) for r in rows if r["core"] and r["quote_ok"]]
+        top = max(cov_core) if cov_core else 1
+        thin = len(close[i["id"]]) < 2
+        v = "filled" if top >= 4 else "partly filled" if top == 3 else ("unverified" if thin else "open")
+        return rows, v, top
+    judged = {}
+    with cf.ThreadPoolExecutor(5) as ex:
+        for k, j in zip(range(len(items)), ex.map(judge, range(len(items)))):
+            rows, v, top = verdict(items[k], j)
+            judged[items[k]["id"]] = dict(j, aspect_rows=rows, verdict=v, core_coverage=top)
+    print("verdicts: " + ", ".join(f"{k} {v['verdict']}" for k, v in judged.items()), flush=True)
+
+    # 6. checker: new adversarial searches for open and partly filled items; the verdict can only go down
+    order = ["open", "unverified", "partly filled", "filled"]
+    if not a.no_checker:
+        for k, i in enumerate(items):
+            jv = judged[i["id"]]
+            if jv["verdict"] not in ("open", "partly filled", "unverified"):
+                continue
+            titles = "\n".join(f"- {papers[x]['meta']['title']}" for x, _ in close[i["id"]])
+            try:
+                ch = LW.call(spec("checker"), LW.fill(PROMPTS / "checker.md", UNIT=unit, INPUTS=(
+                    f"## {unit.upper()} [{i['id']}]\n{i['text']}\nGist: {i['gist']}\nVerdict so far: {jv['verdict']}; the remaining gap as stated: {jv.get('gap', '')}\n\n"
+                    f"## PAPERS ALREADY FOUND\n{titles}")), f"5_checker_{i['id']}", out)
+            except RuntimeError:
+                continue
+            new = {}
+            for q in (ch.get("queries") or [])[:5]:
+                for w in CORPUS.openalex(q, filt, per_page=20):
+                    c = CORPUS.candidate(w, "")
+                    if c["title"] and len(c["abstract"].split()) > 40 and c["id"] not in pool:
+                        new.setdefault(c["id"], c)
+            if not new:
+                jv["checker"] = "no new candidates"; continue
+            nl = list(new.values())
+            ne = embed([f"{c['title']}. {c['abstract']}" for c in nl])
+            top = np.argsort(-(ne @ ie[k]))[:12]
+            body = "\n\n".join(f"[{nl[j]['id']}] {nl[j]['title']} ({nl[j]['venue']}, {nl[j]['year']})\n{' '.join(nl[j]['abstract'].split()[:110])}" for j in top)
+            try:
+                r = LW.call(spec("rerank"), LW.fill(PROMPTS / "rerank.md", UNIT=unit, INPUTS=f"## {unit.upper()} [{i['id']}]\n{i['text']}\nGist: {i['gist']}\n\n## CANDIDATES\n{body}"),
+                            f"5_checker_rerank_{i['id']}", out)
+            except RuntimeError:
+                continue
+            rel = {x.get("id"): x.get("relevance", 0) for x in r.get("candidates", []) if isinstance(x, dict)}
+            hits = [nl[j]["id"] for j in top if rel.get(nl[j]["id"], 0) >= 2][:3]
+            if not hits:
+                jv["checker"] = f"{len(new)} new candidates, none relevant"; continue
+            for pid in hits:
+                pool[pid] = new[pid]
+                papers[pid] = read(pid)
+                papers[pid]["hypotheses"] = extract(pid)[1]
+            j2 = judge(k, hits, "5_checker_judge")
+            rows, v, topc = verdict(i, j2)
+            if order.index(v) > order.index(jv["verdict"]):   # only ever down (towards filled)
+                judged[i["id"]] = dict(j2, aspect_rows=rows, verdict=v, core_coverage=topc,
+                                       checker=f"changed {jv['verdict']} -> {v} after {len(hits)} new paper(s)")
+                close[i["id"]] = close[i["id"]] + [(x, rel[x]) for x in hits]
+            else:
+                jv["checker"] = f"{len(hits)} new relevant paper(s); verdict stands"
+        print("checker: " + ", ".join(f"{k} {v.get('checker', '-')}" for k, v in judged.items()), flush=True)
+
+    # 7. the map: every hypothesis embedded; novelty, impact, similarity layout
+    pts = [{"kind": "project", "id": i["id"], "gist": i["gist"], "year": dt.date.today().year + 1, "verdict": judged[i["id"]]["verdict"]} for i in items]
+    for pid, d in papers.items():
+        for n, h in enumerate(d.get("hypotheses", []), 1):
+            m = d["meta"]
+            pts.append({"kind": "paper", "id": f"{pid}.{n}", "paper": pid, "gist": h["gist"], "year": m.get("year") or 0,
+                        "title": m["title"], "venue": m["venue"], "cites": m.get("cites", 0), "doi": m.get("doi")})
+    E = embed([p["gist"] for p in pts])
+    S = E @ E.T
+    for a_, p in enumerate(pts):
+        prior = [b for b, q in enumerate(pts) if q["kind"] == "paper" and b != a_ and (p["kind"] == "project" or q["year"] < p["year"])
+                 and q.get("paper") != p.get("paper")]
+        if not prior:
+            prior = [b for b, q in enumerate(pts) if q["kind"] == "paper" and q.get("paper") != p.get("paper") and b != a_]
+            p["novelty_note"] = "no earlier hypothesis in the set: compared with all"
+        nn = max(prior, key=lambda b: S[a_, b]) if prior else None
+        p["novelty"] = float(1 - S[a_, nn]) if nn is not None else None
+        p["nearest"] = pts[nn]["id"] if nn is not None else None
+        p["neighbours"] = [pts[b]["id"] for b in sorted(prior, key=lambda b: -S[a_, b])[:3]]
+    pidx = [b for b, q in enumerate(pts) if q["kind"] == "project"]
+    for a_, p in enumerate(pts):   # each paper hypothesis belongs (for colour) to the project item it is most similar to
+        if p["kind"] == "paper":
+            b = max(pidx, key=lambda b: S[a_, b])
+            p["owner"], p["owner_sim"] = pts[b]["id"], float(S[a_, b])
+    rate_impact(out, pts, unit)
+    labels(out, pts, a.level)
+    xy, stress, kept = layout(np.clip(1 - S, 0, 2), [b for b, q in enumerate(pts) if q["kind"] == "project"], a.layout)
+    for p, (x, y) in zip(pts, xy):
+        p["mx"], p["my"] = float(x), float(y)
+    # does the blind impact rating follow citations among the papers? (a check on the rater)
+    rho = impact_check(pts)
+    data = {"date": today, "level": a.level, "items": items, "judged": judged, "close": close, "points": pts,
+            "map_rank_corr": stress, "neighbours_kept": kept, "layout": a.layout, "impact_vs_citations_spearman": rho, "impact_scale": "0-1", "pool": len(pool), "papers_read": len(papers),
+            "full_text": sum(papers[p]["source"] != "abstract only" for p in papers), "cutoff": a.cutoff, "embed_model": EMBED_MODEL}
+    narratives(proj, out, data)
+    regions(out, data)
+    (out / "data.json").write_text(json.dumps(data, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
+    draw(out, data)
+    report(proj, out, data, papers, a)
+    line = (f"- {dt.datetime.now():%Y-%m-%d %H:%M} | gap ({a.level}{', ' + a.only if a.only else ''}) | {len(LW.COSTS)} agent calls | "
+            + ", ".join(f"{k} ${v:.2f}" for k, v in LW.cost_by_pass().items()) + f" | total ${LW.total_cost():.2f} | {out}")
+    with (proj / "log.md").open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+    (out / "costs.json").write_text(json.dumps(LW.COSTS, indent=1), encoding="utf-8")
+    print(line, flush=True)
+
+
+IMPACT_PASSES = (("impact", 0), ("impact_b", 1), ("impact", 2))   # (model spec, shuffle): two models, three orders
+
+
+def rate_impact(out, pts, unit, label="6_impact"):
+    """Impact if true, 0-1, rated blind three times (every statement shuffled and anonymous, a different order each time,
+    two models): p["impact"] is the mean, p["impact_sd"] the spread, p["impact_ratings"] the three ratings."""
+    runs = []
+    for k, (sp, seed) in enumerate(IMPACT_PASSES):
+        order = sorted(range(len(pts)), key=lambda x: ((len(pts[x]["gist"]) * 7919 + x * 104729) * (1 + 2 * seed) + 7907 * seed) % 9973)
+        body = "\n".join(f"[h{n}] {pts[x]['gist']}" for n, x in enumerate(order))
+        try:
+            imp = LW.call(spec(sp), LW.fill(PROMPTS / "impact.md", UNIT=unit, INPUTS=body), label if k == 0 else f"{label}_{'abc'[k]}", out).get("ratings", {})
+        except RuntimeError:
+            imp = {}
+        got = {}
+        for n, x in enumerate(order):
+            r = imp.get(f"h{n}") or {}
+            if isinstance(r.get("impact"), (int, float)):
+                got[x] = (min(1.0, max(0.0, float(r["impact"]))), r.get("why", ""))
+        runs.append(got)
+    for x, p in enumerate(pts):
+        rated = [r[x] for r in runs if x in r]
+        vals = [v for v, _ in rated]
+        p["impact"] = round(sum(vals) / len(vals), 3) if vals else None
+        p["impact_sd"] = round(statistics.pstdev(vals), 3) if len(vals) > 1 else None
+        p["impact_ratings"] = [round(v, 3) for v in vals]
+        p["impact_why"] = rated[0][1] if rated else ""
+
+
+def impact_check(pts):
+    """Does the blind impact rating follow citations among the papers? Spearman with log citations per year."""
+    pp = [p for p in pts if p["kind"] == "paper" and p.get("impact") is not None and p.get("year")]
+    return spearman([p["impact"] for p in pp], [math.log1p(p["cites"]) / max(1, dt.date.today().year - p["year"] + 1) for p in pp]) if len(pp) > 5 else None
+
+
+def fronts(pts):
+    """Pareto layers of the project's items on (novelty, impact), both higher = better: 1 = not beaten on both by any other."""
+    left = [p for p in pts if p["kind"] == "project" and p.get("novelty") is not None and p.get("impact") is not None]
+    layer, out = 1, {}
+    while left:
+        top = [p for p in left if not any(q["novelty"] >= p["novelty"] and q["impact"] >= p["impact"] and (q["novelty"], q["impact"]) != (p["novelty"], p["impact"]) for q in left)]
+        for p in top:
+            out[p["id"]] = layer
+        left = [p for p in left if p["id"] not in out]
+        layer += 1
+    return out
+
+
+def narratives(proj, out, data):
+    """Panel C: 2-4 possible messages of a paper, each through 2-4 of the project's items in order, chosen among those on the
+    best novelty x impact fronts that are not filled. One agent call; narratives.json and data["narratives"]."""
+    pts, level = data["points"], data.get("level", "hypotheses")
+    unit, unit_pl = ("hypothesis", "hypotheses") if level == "hypotheses" else ("claim", "claims")
+    layer = fronts(pts)
+    for p in pts:
+        if p["kind"] == "project":
+            p["front"] = layer.get(p["id"])
+    pool = [p for p in pts if p["kind"] == "project" and p.get("front") and p.get("verdict") != "filled"]
+    pool.sort(key=lambda p: (p["front"], -(p["novelty"] + p["impact"])))
+    cands = [p for p in pool if p["front"] <= 2]
+    cands = cands if len(cands) >= 4 else pool[:6]
+    data["narrative_candidates"] = [p["id"] for p in cands]
+    data["narratives"] = []
+    if len(cands) < 2:
+        return []
+    judged = data.get("judged", {})
+    claims = project_claims(proj)
+    def support(p):
+        """What the project itself has for one candidate: its claims rows (hypotheses level), or the claim's own row."""
+        rows = [c for c in claims if (p["id"] in c["hyps"] if level == "hypotheses" else c["id"] == p["id"])]
+        if not rows:
+            return "Project evidence: no claim in CLAIMS.md yet."
+        return "Project evidence (CLAIMS.md):\n" + "\n".join(f"  {c['id']} [{c['level']}] {c['text'][:260]}" for c in rows[:8])
+    body = "\n\n".join(f"[{p['id']}] {p.get('short') or ''}\n{p['gist']}\nnovelty {p['novelty']:.2f} · impact {p['impact']:.2f} · front {p['front']} · gap {p.get('verdict')}"
+                        f"\nStill open in the literature: {str(judged.get(p['id'], {}).get('gap', ''))[:500]}\n{support(p)}" for p in cands)
+    target = (proj / "TARGET.md").read_text(encoding="utf-8")[:4000] if (proj / "TARGET.md").exists() else ""
+    try:
+        got = LW.call(spec("narrative"), LW.fill(PROMPTS / "narratives.md", UNIT=unit, UNIT_PL=unit_pl,
+                                                 INPUTS=f"## PROJECT TARGET (context)\n{target}\n\n## {unit_pl.upper()}\n{body}"), "8_narratives", out).get("narratives", [])
+    except RuntimeError as e:
+        print(f"narratives: none ({e})", flush=True); got = []
+    ok, by = [], {p["id"]: p for p in cands}
+    for n in got if isinstance(got, list) else []:
+        path = [x for x in dict.fromkeys(n.get("path") or []) if x in by][:4]
+        if len(path) < 2 or not str(n.get("message", "")).strip():
+            continue
+        ev = {str(e.get("id")): " ".join(str(e.get("support", "")).split())[:300] for e in n.get("evidence") or [] if isinstance(e, dict) and e.get("id") in path}
+        ok.append({"title": " ".join(str(n.get("title", "")).split())[:80], "message": " ".join(str(n["message"]).split())[:300], "path": path,
+                   "arc": str(n.get("arc", ""))[:400], "new": str(n.get("new", ""))[:400], "risk": str(n.get("risk", ""))[:400],
+                   "evidence": [{"id": x, "support": ev.get(x, "")} for x in path], "missing": " ".join(str(n.get("missing", "")).split())[:400],
+                   "novelty": round(sum(by[x]["novelty"] for x in path) / len(path), 3), "impact": round(sum(by[x]["impact"] for x in path) / len(path), 3)})
+    data["narratives"] = ok[:4]
+    (out / "narratives.json").write_text(json.dumps({"model": SPECS["narrative"][0], "candidates": data["narrative_candidates"],
+                                                     "fronts": layer, "narratives": data["narratives"]}, indent=1, ensure_ascii=False), encoding="utf-8")
+    return data["narratives"]
+
+
+def regions(out, data):
+    """Named regions of panel B: k-means on the map's coordinates (k from 5 to 9, the best silhouette), each region named
+    in 2-4 plain words by one agent from its members' labels. data["regions"] = [{name, x, y, members}], regions.json.
+    The names describe the map; they are not a classification of the field."""
+    import numpy as np
+    from sklearn.cluster import KMeans
+    from sklearn.metrics import silhouette_score
+    pts = [p for p in data["points"] if p.get("mx") is not None and p.get("my") is not None]
+    if len(pts) < 20:
+        data["regions"] = []; return []
+    X = np.array([[p["mx"], p["my"]] for p in pts])
+    best = None
+    for k in range(5, 10):
+        lab = KMeans(n_clusters=k, n_init=10, random_state=0).fit_predict(X)
+        sc = silhouette_score(X, lab)
+        if best is None or sc > best[0] + 0.01:
+            best = (sc, k, lab)
+    sc, k, lab = best
+    groups = [[pts[i] for i in np.where(lab == r)[0]] for r in range(k)]
+    body = "\n\n".join(f"[region {r + 1}] {len(g)} points\n" + "\n".join(f"- {p.get('short') or p['gist'][:160]}" for p in
+                        sorted(g, key=lambda p: (p["kind"] != "project", -(p.get("cites") or 0)))[:25]) for r, g in enumerate(groups))
+    try:
+        got = LW.call(spec("label"), LW.fill(PROMPTS / "regions.md", INPUTS=body), "9_regions", out).get("regions", {})
+    except RuntimeError as e:
+        print(f"regions: unnamed ({e})", flush=True); got = {}
+    data["regions"] = []
+    for r, g in enumerate(groups):
+        name = " ".join(str(got.get(str(r + 1)) or got.get(f"region {r + 1}") or "").split())
+        name = name if len(name) <= 60 else name[:60].rsplit(" ", 1)[0]
+        xy = X[lab == r]
+        data["regions"].append({"name": name or f"region {r + 1}", "x": round(float(xy[:, 0].mean()), 3), "y": round(float(xy[:, 1].mean()), 3),
+                                "members": [p["id"] for p in g]})
+    data["regions_silhouette"] = round(float(sc), 3)
+    (out / "regions.json").write_text(json.dumps({"model": SPECS["label"][0], "k": k, "silhouette": data["regions_silhouette"],
+                                                  "regions": data["regions"]}, indent=1, ensure_ascii=False), encoding="utf-8")
+    return data["regions"]
+
+
+def labels(out, pts, level):
+    """One very short sentence per point, for the map's labels: labels.json in the run folder ({id: sentence}), also set as
+    p["short"]. A label agent sees the gists only; it does not judge them. Points it misses get none (the gist stays)."""
+    f = out / "labels.json"
+    have = json.loads(f.read_text(encoding="utf-8")).get("labels", {}) if f.exists() else {}
+    todo = [p for p in pts if p["id"] not in have]
+    if todo:
+        body = "\n".join(f"[{p['id']}] {p['gist']}" for p in todo)
+        try:
+            got = LW.call(spec("label"), LW.fill(PROMPTS / "label.md", INPUTS=body), "7_labels" if not have else "7_labels_more", out).get("labels", {})
+        except RuntimeError as e:
+            print(f"labels: none ({e})", flush=True); got = {}
+        have.update({k: " ".join(str(v).split())[:140] for k, v in got.items() if k in {p["id"] for p in todo} and str(v).strip()})
+        f.write_text(json.dumps({"model": SPECS["label"][0], "level": level, "labels": have}, indent=1, ensure_ascii=False), encoding="utf-8")
+    for p in pts:
+        if have.get(p["id"]):
+            p["short"] = have[p["id"]]
+    return have
+
+
+def layout(D, project_idx, method="tsne"):
+    """2-D map of a dissimilarity matrix. method "tsne" (default): t-SNE (perplexity 20) on the distances, started from a
+    metric MDS layout, which keeps each item's nearest neighbours near it; "mds": metric MDS (SMACOF from classical MDS),
+    which keeps the overall distances more faithfully. Returns the coordinates and two checks of the map: the share of
+    each project item's 3 nearest neighbours (in the full embedding space) that are also its 3 nearest on the map, and
+    the rank correlation between map distances and true distances over all pairs."""
+    import numpy as np, warnings
+    from sklearn.manifold import MDS, TSNE
+    D = D.copy(); np.fill_diagonal(D, 0)
+    X0, _ = classical_mds(D)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            X = MDS(n_components=2, dissimilarity="precomputed", metric=True, n_init=1, max_iter=600, random_state=0,
+                    normalized_stress=False).fit_transform(D, init=X0)
+        except Exception:   # noqa: BLE001
+            X = X0
+        if method == "tsne" and len(D) > 25:
+            init = (X - X.mean(0)) / max(1e-9, X[:, 0].std()) * 1e-4
+            X = TSNE(n_components=2, metric="precomputed", init=init, perplexity=min(20, (len(D) - 1) // 3), random_state=0).fit_transform(D)
+    n = len(D)
+    d2 = np.sqrt(((X[:, None, :] - X[None, :, :]) ** 2).sum(-1))
+    iu = np.triu_indices(n, 1)
+    kept = [len(set([b for b in np.argsort(D[a]) if b != a][:3]) & set([b for b in np.argsort(d2[a]) if b != a][:3])) / 3 for a in project_idx]
+    rd, rm = np.argsort(np.argsort(D[iu])), np.argsort(np.argsort(d2[iu]))
+    rho = float(np.corrcoef(rd, rm)[0, 1])
+    return X, round(rho, 2), round(float(np.mean(kept)), 2) if kept else None
+
+
+def classical_mds(D):
+    """Classical (Torgerson) MDS of a distance matrix to 2-D, with Kruskal's stress-1 of the result."""
+    import numpy as np
+    n = len(D)
+    J = np.eye(n) - np.ones((n, n)) / n
+    B = -0.5 * J @ (D ** 2) @ J
+    w, V = np.linalg.eigh(B)
+    idx = np.argsort(w)[::-1][:2]
+    X = V[:, idx] * np.sqrt(np.maximum(w[idx], 0))
+    d2 = np.sqrt(((X[:, None, :] - X[None, :, :]) ** 2).sum(-1))
+    iu = np.triu_indices(n, 1)
+    stress = float(np.sqrt(((D[iu] - d2[iu]) ** 2).sum() / max(1e-12, (D[iu] ** 2).sum())))
+    return X, round(stress, 3)
+
+
+def spearman(x, y):
+    import numpy as np
+    rx, ry = np.argsort(np.argsort(x)), np.argsort(np.argsort(y))
+    return round(float(np.corrcoef(rx, ry)[0, 1]), 2)
+
+
+# ----------------------------------------------------------------------------- figures
+PROJECT_COL = "#E2675B"
+PAL = ["#2F8FCF", "#2E8B57", "#8E5CC4", "#D99A1E", "#1FA3A3", "#C4507A", "#6B7280", "#7A8F2E", "#3D5A99", "#B5651D"]
+
+
+def short_ref(p):
+    a = re.split(r"[,:]", p.get("title", ""))[0][:38]
+    return f"{a}… ({p.get('year')})"
+
+
+def draw(out, data):
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    pts = data["points"]
+    proj = [p for p in pts if p["kind"] == "project"]
+    col_of = {p["id"]: PAL[k % len(PAL)] for k, p in enumerate(proj)}
+    byid = {p["id"]: p for p in pts}
+    narr = data.get("narratives") or []
+    fig, axes = plt.subplots(1, 3 if narr else 2, figsize=(22 if narr else 15, 6.6), dpi=160, gridspec_kw={"width_ratios": [1, 1, 0.8]} if narr else None)
+    A, B = axes[0], axes[1]
+    rng = np.random.default_rng(0)
+    old = data.get("impact_scale") != "0-1"   # runs before 18 Dec 2026 rated 1-5: shown as (x - 1) / 4, jittered
+    jit = {p["id"]: rng.uniform(-0.03, 0.03) if old else 0.0 for p in pts}
+    def imp(p):
+        v = p.get("impact")
+        return ((v - 1) / 4 if old and v is not None else (v or 0)) + jit[p["id"]]
+    for ax, xkey, ykey in ((A, "novelty", None), (B, "mx", "my")):
+        for p in pts:
+            if p["kind"] != "paper" or p.get(xkey) is None:
+                continue
+            y = imp(p) if ykey is None else p[ykey]
+            c = col_of.get(p.get("owner")) or "#B8BEC8"
+            s = 18 + 10 * math.log1p(p.get("cites") or 0)
+            ax.scatter(p[xkey], y, s=s, color=c, alpha=0.6 if (p.get("owner_sim") or 0) > 0.75 else 0.3, edgecolor="white", linewidth=0.6, zorder=2)
+        for p in proj:
+            y = imp(p) if ykey is None else p[ykey]
+            for nb in p["neighbours"]:
+                q = byid[nb]
+                qy = imp(q) if ykey is None else q[ykey]
+                ax.plot([p[xkey], q[xkey]], [y, qy], color=col_of[p["id"]], alpha=0.45, lw=1, zorder=1)
+            mk = {"open": "*", "partly filled": "P", "filled": "X", "unverified": "o"}[p["verdict"]]
+            ax.scatter(p[xkey], y, s=260, marker=mk, color=col_of[p["id"]], edgecolor="black", linewidth=0.8, zorder=4)
+            ax.annotate(p["id"], (p[xkey], y), xytext=(6, 6), textcoords="offset points", fontsize=10, weight="bold", zorder=5)
+        ax.spines[["top", "right"]].set_visible(False)
+    A.set_xlabel("novelty  (1 − similarity to the closest earlier hypothesis)")
+    A.set_ylabel("impact if true  (0–1, rated blind)")
+    A.set_ylim(-0.05, 1.05)
+    if narr:
+        C = axes[2]
+        for p in proj:
+            if p.get("novelty") is None or p.get("impact") is None:
+                continue
+            mk = {"open": "*", "partly filled": "P", "filled": "X", "unverified": "o"}[p["verdict"]]
+            on = p["id"] in set(data.get("narrative_candidates") or [])
+            C.scatter(p["novelty"], imp(p), s=220, marker=mk, color=col_of[p["id"]], alpha=1 if on else 0.3, edgecolor="black", linewidth=0.8, zorder=4)
+            C.annotate(p["id"], (p["novelty"], imp(p)), xytext=(6, 6), textcoords="offset points", fontsize=9.5, weight="bold", alpha=1 if on else 0.4, zorder=5)
+        top = sorted([p for p in proj if p.get("front") == 1], key=lambda p: p["novelty"])
+        if len(top) > 1:
+            C.plot([p["novelty"] for p in top], [imp(p) for p in top], ls="--", color="#999", lw=1, zorder=1, label="best front (novelty × impact)")
+        NP = ["#D1495B", "#00798C", "#EDAE49", "#30638E"]
+        for k, n in enumerate(narr):
+            xs = [byid[x]["novelty"] for x in n["path"]]; ys = [imp(byid[x]) for x in n["path"]]
+            d = (k - (len(narr) - 1) / 2) * 0.006
+            C.annotate("", xy=(xs[-1] + d, ys[-1] + d), xytext=(xs[-2] + d, ys[-2] + d), arrowprops=dict(arrowstyle="->", color=NP[k % 4], lw=2), zorder=3)
+            C.plot([x + d for x in xs], [y + d for y in ys], color=NP[k % 4], lw=2.4, alpha=0.85, zorder=3, label=f"N{k + 1}. {n['title']}")
+        C.set_xlabel("novelty"); C.set_ylabel("impact if true (0–1)"); C.set_ylim(-0.05, 1.05)
+        C.set_title("C. Possible narratives through the best hypotheses", loc="left", fontsize=12, weight="bold")
+        C.legend(loc="lower left", fontsize=8.5, frameon=False)
+        C.spines[["top", "right"]].set_visible(False)
+    A.set_title("A. Novelty × impact", loc="left", fontsize=12, weight="bold")
+    for r in data.get("regions") or []:   # named regions of the similarity map, behind the points
+        B.annotate(r["name"], (r["x"], r["y"]), ha="center", va="center", fontsize=10.5, style="italic", color="#5B6472", alpha=0.75, zorder=0)
+    B.set_xticks([]); B.set_yticks([])
+    B.set_title(f"B. Similarity map: near = similar ({data.get('layout', 'tsne')}; nearest neighbours kept {data.get('neighbours_kept')}, distance rank corr. {data["map_rank_corr"]})", loc="left", fontsize=10.5, weight="bold")
+    from matplotlib.lines import Line2D
+    h = [Line2D([], [], marker=m, ls="", color="#444", markersize=11, label=l) for m, l in (("*", "project: gap open"), ("P", "project: partly filled"),
+          ("X", "project: filled"), ("o", "project: unverified"))]
+    h += [Line2D([], [], marker="o", ls="", color="#9aa", alpha=0.6, markersize=8, label="hypothesis of a published paper (size: citations)")]
+    fig.legend(handles=h, loc="lower center", ncol=5, frameon=False, fontsize=9)
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.savefig(out / "gap_map.png"); fig.savefig(out / "gap_map.svg"); plt.close(fig)
+    html_map(out, data, col_of)
+
+
+def html_map(out, data, col_of):
+    """A self-contained page: the same two panels as SVG, every point with a tooltip (gist, source, scores)."""
+    pts = data["points"]
+    W, H, M = 560, 420, 40
+    def panel(xk, yk, title):
+        xs = [p[xk] for p in pts if p.get(xk) is not None]
+        ys = [(p.get(yk) or 0) for p in pts if p.get(xk) is not None]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys) - 0.3, max(ys) + 0.3
+        X = lambda v: M + (v - x0) / max(1e-9, x1 - x0) * (W - 2 * M)
+        Y = lambda v: H - M - (v - y0) / max(1e-9, y1 - y0) * (H - 2 * M)
+        byid = {p["id"]: p for p in pts}
+        g = [f'<text x="{M}" y="22" class="t">{html.escape(title)}</text>']
+        for p in pts:
+            if p["kind"] == "project":
+                for nb in p["neighbours"]:
+                    q = byid[nb]
+                    g.append(f'<line x1="{X(p[xk]):.1f}" y1="{Y(p.get(yk) or 0):.1f}" x2="{X(q[xk]):.1f}" y2="{Y(q.get(yk) or 0):.1f}" stroke="{col_of[p["id"]]}" stroke-opacity=".45"/>')
+        for p in sorted(pts, key=lambda p: p["kind"] == "project"):
+            if p.get(xk) is None:
+                continue
+            tip = (f"{p['id']} ({'this project' if p['kind'] == 'project' else html.escape(p.get('title', '')) + ', ' + str(p.get('venue', '')) + ' ' + str(p.get('year', ''))})\n"
+                   + (f"{html.escape(p['short'])}\n" if p.get("short") else "") + f"{html.escape(p['gist'])}\nnovelty {(p.get('novelty') or 0):.2f} · impact {p.get('impact')}" + (f" · gap {p['verdict']}" if p["kind"] == "project" else f" · {p.get('cites', 0)} citations"))
+            if p["kind"] == "project":
+                g.append(f'<g><title>{tip}</title><circle cx="{X(p[xk]):.1f}" cy="{Y(p.get(yk) or 0):.1f}" r="9" fill="{col_of[p["id"]]}" stroke="#000"/>'
+                         f'<text x="{X(p[xk]) + 11:.1f}" y="{Y(p.get(yk) or 0) - 8:.1f}" class="l">{html.escape(p["id"])}</text></g>')
+            else:
+                r = 3 + 1.6 * math.log1p(p.get("cites") or 0)
+                g.append(f'<g><title>{tip}</title><circle cx="{X(p[xk]):.1f}" cy="{Y(p.get(yk) or 0):.1f}" r="{r:.1f}" fill="{col_of.get(p.get("owner")) or "#B8BEC8"}" fill-opacity=".55"/></g>')
+        return f'<svg viewBox="0 0 {W} {H}" width="{W}" height="{H}">' + "".join(g) + "</svg>"
+    for p in pts:
+        v = p.get("impact")
+        p["imp_plot"] = ((v - 1) / 4 if data.get("impact_scale") != "0-1" and v is not None else (v or 0))
+    page = ("<!doctype html><meta charset='utf-8'><title>Gap map</title><style>body{font:14px/1.45 system-ui,sans-serif;margin:24px;color:#1F2A3C;background:#fff}"
+            ".t{font:600 14px system-ui}.l{font:700 12px system-ui}svg{border:1px solid #e3e6ea;margin:6px}</style>"
+            f"<h1>Gap map ({data['date']}, {data['level']})</h1><p>Hover a point for its statement. Left: novelty against blind-rated impact; lines join each project "
+            f"{'hypothesis' if data['level'] == 'hypotheses' else 'claim'} to its three nearest. Right: near means similar ({data.get('layout', 'tsne')} layout; share of each project item's three nearest neighbours that stay nearest on the map: {data.get('neighbours_kept')}; rank correlation of map and true distances: {data["map_rank_corr"]}).</p>"
+            + panel("novelty", "imp_plot", "A. Novelty × impact") + panel("mx", "my", "B. Similarity map"))
+    (out / "gap_map.html").write_text(page, encoding="utf-8")
+
+
+# ----------------------------------------------------------------------------- report
+def report(proj, out, data, papers, a):
+    lvl = data["level"]
+    rel = out.relative_to(proj) if out.is_relative_to(proj) else out
+    L = [f"# Gap evaluation ({data['date']}, {lvl})\n",
+         f"Coverage: {data['pool']} candidate papers retrieved from OpenAlex, {data['papers_read']} read ({data['full_text']} in full text, the rest from the abstract)"
+         + (f", literature up to {data['cutoff']}" if data['cutoff'] else "") + f". Embeddings: {data['embed_model']}. The verdict rule and the map are described in the skill.\n",
+         f"![gap map]({rel}/gap_map.png)\n\nInteractive version: `{rel}/gap_map.html`. Similarity map ({data.get('layout')}): rank correlation of map and true distances {data["map_rank_corr"]}; "
+         f"nearest neighbours kept on the map {data.get('neighbours_kept')}; blind impact vs citations of the papers (Spearman) {data['impact_vs_citations_spearman']}.\n",
+         "## Verdicts\n", "| id | verdict | core coverage | novelty | impact | novelty type | checker | the remaining gap |", "| :- | :- | -: | -: | -: | :- | :- | :- |"]
+    pmap = {p["id"]: p for p in data["points"]}
+    for i in data["items"]:
+        j = data["judged"][i["id"]]; p = pmap[i["id"]]
+        L.append(f"| {i['id']} | **{j['verdict']}** | {j['core_coverage']} | {(p.get('novelty') or 0):.2f} | {p.get('impact')} | {j.get('novelty_type', '')} | "
+                 f"{j.get('checker', '-')} | {str(j.get('gap', '')).replace('|', '/')} |")
+    if data.get("narratives"):
+        L.append("\n## Possible narratives (panel C)\n\nChosen by one agent among the " + ", ".join(data.get("narrative_candidates", []))
+                 + " (the best novelty × impact fronts, not filled). Proposals for the PI, not decisions.\n")
+        for k, n in enumerate(data["narratives"], 1):
+            L.append(f"**N{k}. {n['title']}** ({' → '.join(n['path'])}; mean novelty {n['novelty']:.2f}, mean impact {n['impact']:.2f})  \n{n['message']}  \n"
+                     f"*Arc:* {n['arc']}  \n*New:* {n['new']}  \n*Risk:* {n['risk']}  \n"
+                     + "".join(f"*Evidence, {e['id']}:* {e['support'] or '–'}  \n" for e in n.get("evidence") or [])
+                     + (f"*Still missing:* {n['missing']}\n" if n.get("missing") else ""))
+    for i in data["items"]:
+        j = data["judged"][i["id"]]
+        L.append(f"\n## {i['id']}: {j['verdict']}\n\n*{i['gist']}*\n\n**What is already known.** {j.get('known', '')}\n\n**The remaining gap.** {j.get('gap', '')}\n")
+        L.append("| aspect | core | coverage | paper | quote (verified?) |\n| :- | :-: | -: | :- | :- |")
+        for r in j.get("aspect_rows", []):
+            pid = r.get("paper"); m = papers.get(pid, {}).get("meta", {})
+            ref = f"{m.get('title', '')[:60]} ({m.get('year', '')})" if m else (pid or "")
+            L.append(f"| {r.get('aspect')} | {'✓' if r['core'] else ''} | {r.get('coverage')} | {ref.replace('|', '/')} | “{str(r.get('quote', ''))[:160].replace('|', '/')}” {'✓' if r['quote_ok'] else '✗ not found in the text'} |")
+        L.append("\nClosest papers: " + "; ".join(f"{papers[x]['meta']['title'][:80]} ({papers[x]['meta']['year']}, relevance {r})" for x, r in data["close"][i["id"]] if x in papers))
+    js = {"skill": "gap", "date": data["date"], "scope": a.only or "all", "level": lvl,
+          "items": [{"id": i["id"], "status": data["judged"][i["id"]]["verdict"], "novelty": round(pmap[i["id"]].get("novelty") or 0, 3), "impact": pmap[i["id"]].get("impact"),
+                     "closest": [x for x, _ in data["close"][i["id"]]][:3], "gap": data["judged"][i["id"]].get("gap", ""), "checker": data["judged"][i["id"]].get("checker", "")}
+                    for i in data["items"]],
+          "coverage": {"pool": data["pool"], "read": data["papers_read"], "full_text": data["full_text"], "cutoff": data["cutoff"]},
+          "based_on": ["TARGET.md" if lvl == "hypotheses" else "project/CLAIMS.md"],
+          "suggested_next": [{"skill": "ideas", "why": "develop the open gaps"}] if any(data["judged"][i["id"]]["verdict"] == "open" for i in data["items"]) else []}
+    L.append("\n```json\n" + json.dumps(js, indent=1, ensure_ascii=False) + "\n```\n")
+    name = f"{data['date']}_gap{'' if lvl == 'hypotheses' else '_claims'}{('_' + re.sub(r'[^A-Za-z0-9]+', '-', a.only)) if a.only else ''}.md"
+    (proj / "project" / "reviews" / name).write_text("\n".join(L), encoding="utf-8")
+    print("report:", proj / "project" / "reviews" / name, flush=True)
+
+
+if __name__ == "__main__":
+    main()

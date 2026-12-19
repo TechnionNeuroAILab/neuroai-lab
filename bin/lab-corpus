@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""lab-corpus: a style corpus for a manuscript (neuroai-lab skill "style-corpus"; used by `draft` and `rewrite`).
+
+    lab-corpus <project_dir> --venue <card> [--manuscript <main.tex>] [--out DIR] [--n 30] [--keep 10] [--max-age 30]
+
+1. Queries: an agent reads TARGET.md and the manuscript's title, abstract and introduction and writes search queries.
+2. Search: OpenAlex (open-access articles and preprints), plus the same queries restricted to the target venue.
+3. Rank: an agent ranks the candidates by closeness to the manuscript (topic, question, methods, audience).
+4. Download: the top --n papers with readable full text (Europe PMC JATS XML first, then the open PDF through pdftotext).
+5. Select: an agent reads samples of each paper and keeps the --keep best, for the quality of the writing and the
+   closeness to the manuscript and the target venue.
+6. Label: one agent per kept paper labels every paragraph by its function (intro gap, results walkthrough, ...) and
+   rates it as a model of writing.
+7. Profile: the best paragraphs per function become exemplars.jsonl; an agent writes style_profile.md from them and from
+   computed statistics of the corpus and of the manuscript.
+
+Output (default project/writing/corpus/<date>/): corpus.json, selection.md, exemplars.jsonl, style_profile.md,
+stats.json, papers/<k>.json (parsed text), README.md. A corpus younger than --max-age days for the same venue is reused
+unless --force. Downloads are open-access papers used only as a style reference inside the lab; nothing is
+redistributed and no sentence is copied (lab-rewrite checks for shared word runs).
+"""
+import argparse, concurrent.futures as cf, datetime as dt, json, math, pathlib, re, subprocess, sys, tempfile, time
+import urllib.parse, urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import labwrite as LW  # noqa: E402
+
+LAB = pathlib.Path(__file__).resolve().parent.parent
+PROMPTS = LAB / "skills" / "style-corpus" / "prompts"
+SPECS = {  # pass: (model, effort, budget per call USD)
+    "queries": ("claude-opus-5-5", "medium", 1.50),
+    "rank":    ("claude-sonnet-5-5", "high", 2.00),
+    "select":  ("claude-opus-5-5", "high", 5.00),
+    "label":   ("claude-sonnet-5-5", "medium", 1.50),
+    "profile": ("claude-opus-5-5", "high", 4.00),
+}
+spec = lambda p: SPECS[p] + (p,)
+FUNCTIONS = ["abstract", "intro_hook", "intro_background", "intro_gap", "intro_here_we", "intro_roadmap",
+             "results_opener", "results_walkthrough", "results_mechanism", "results_control", "results_transition",
+             "discussion_summary", "discussion_context", "discussion_limitation", "discussion_prediction", "methods_overview", "other"]
+VENUE_SOURCE = {"plos_cb": "PLOS Computational Biology", "prxlife": "PRX Life", "neurips": "Neural Information Processing Systems",
+                "cogsci": "Proceedings of the Annual Meeting of the Cognitive Science Society", "ncomms": "Nature Communications",
+                "elife": "eLife", "neuron": "Neuron", "pnas": "Proceedings of the National Academy of Sciences"}
+UA = "neuroai-lab-corpus/1.0"
+
+
+def get(url, timeout=60, binary=False, limit=40_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError("too large")
+                return data if binary else data.decode("utf-8", "replace")
+        except Exception as e:   # noqa: BLE001
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
+
+
+# ----------------------------------------------------------------------------- manuscript and project text
+def manuscript_seed(proj, ms):
+    target = (proj / "TARGET.md").read_text(encoding="utf-8") if (proj / "TARGET.md").exists() else ""
+    title = abstract = intro = ""
+    paras = []
+    if ms and ms.exists():
+        tex = ms.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"\\title(?:\[[^\]]*\])?\{(.+?)\}\s*\n", tex, re.S)
+        title = LW.plain(m.group(1)) if m else ""
+        m = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", tex, re.S)
+        abstract = LW.plain(m.group(1)) if m else ""
+        body = tex[tex.find("\\begin{document}"):] if "\\begin{document}" in tex else tex
+        body = re.split(r"\\bibliography|\\appendix|\\end\{document\}", body)[0]
+        body = re.sub(r"\\begin\{(figure|table|equation|align)\*?\}.*?\\end\{\1\*?\}", " ", body, flags=re.S)
+        paras = [p for p in re.split(r"\n\s*\n", body) if len(LW.plain(p).split()) > 25]
+        m = re.search(r"\\section\*?\{[^}]*Introduction[^}]*\}(.*?)(\\section)", body, re.S)
+        intro = LW.plain(m.group(1))[:9000] if m else " ".join(LW.plain(p) for p in paras[:6])[:9000]
+    return {"target": target[:12000], "title": title, "abstract": abstract, "intro": intro, "paragraphs": paras}
+
+
+# ----------------------------------------------------------------------------- search
+def openalex(query, extra_filter="", per_page=40):
+    f = "is_oa:true,type:article|preprint,from_publication_date:2008-01-01" + ("," + extra_filter if extra_filter else "")
+    url = "https://api.openalex.org/works?" + urllib.parse.urlencode({"search": query, "filter": f, "per-page": per_page})
+    try:
+        return json.loads(get(url)).get("results", [])
+    except Exception as e:   # noqa: BLE001
+        print(f"  ! OpenAlex: {query!r}: {e}", flush=True)
+        return []
+
+
+def source_id(name):
+    try:
+        res = json.loads(get("https://api.openalex.org/sources?" + urllib.parse.urlencode({"search": name, "per-page": 3}))).get("results", [])
+        return res[0]["id"].rsplit("/", 1)[-1] if res else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def abstract_of(w):
+    inv = w.get("abstract_inverted_index") or {}
+    pos = {i: word for word, idx in inv.items() for i in idx}
+    return " ".join(pos[i] for i in sorted(pos))
+
+
+def candidate(w, venue_name):
+    loc = w.get("primary_location") or {}
+    src = (loc.get("source") or {}).get("display_name") or ""
+    ids = w.get("ids") or {}
+    pmcid = ids.get("pmcid")
+    pmcid = ("PMC" + pmcid.rstrip("/").rsplit("/", 1)[-1].replace("PMC", "")) if pmcid else None
+    arxiv = None
+    for l in w.get("locations") or []:
+        u = (l.get("landing_page_url") or "") + " " + (l.get("pdf_url") or "")
+        m = re.search(r"arxiv\.org/(?:abs|pdf)/([0-9.]+)", u)
+        if m:
+            arxiv = m.group(1); break
+    pdf = (w.get("best_oa_location") or {}).get("pdf_url")
+    return {"id": w["id"].rsplit("/", 1)[-1], "title": w.get("title") or "", "year": w.get("publication_year"),
+            "venue": src, "cites": w.get("cited_by_count") or 0, "doi": w.get("doi"), "pmcid": pmcid, "arxiv": arxiv, "pdf": pdf,
+            "abstract": abstract_of(w)[:1500], "venue_match": bool(venue_name) and venue_name.lower()[:20] in src.lower(),
+            "relevance": w.get("relevance_score") or 0}
+
+
+# ----------------------------------------------------------------------------- full text
+def jats_sections(xml):
+    from defusedxml import ElementTree as ET
+    root = ET.fromstring(xml)
+    txt = lambda el: re.sub(r"\s+", " ", "".join(el.itertext())).strip()
+    out = []
+    ab = root.find(".//front//abstract")
+    if ab is not None:
+        ps = [txt(p) for p in ab.iter("p") if txt(p)]
+        if ps:
+            out.append({"title": "Abstract", "paragraphs": ps})
+    body = root.find(".//body")
+    if body is None:
+        return out
+    def walk(sec, prefix):
+        t = sec.find("title")
+        title = (prefix + " / " if prefix else "") + (txt(t) if t is not None else "")
+        ps = [txt(p) for p in sec.findall("p") if len(txt(p).split()) > 15]
+        if ps:
+            out.append({"title": title.strip(" /"), "paragraphs": ps})
+        for s in sec.findall("sec"):
+            walk(s, title)
+    loose = [txt(p) for p in body.findall("p") if len(txt(p).split()) > 15]
+    if loose:
+        out.append({"title": "Main", "paragraphs": loose})
+    for s in body.findall("sec"):
+        walk(s, "")
+    return out
+
+
+HEAD = re.compile(r"^\s*(\d+(\.\d+)*\.?\s+)?(abstract|introduction|results?|discussion|methods?|materials and methods|conclusions?|background|model|theory)\s*$", re.I)
+
+
+def pdf_sections(pdf_bytes):
+    with tempfile.TemporaryDirectory() as td:
+        p = pathlib.Path(td) / "x.pdf"
+        p.write_bytes(pdf_bytes)
+        r = subprocess.run(["pdftotext", "-enc", "UTF-8", str(p), "-"], capture_output=True, text=True, timeout=120)
+    text = r.stdout
+    text = re.split(r"\n\s*(References|REFERENCES|Bibliography|Acknowledg(e)?ments)\s*\n", text)[0]
+    out, cur = [], {"title": "Main", "paragraphs": []}
+    for block in re.split(r"\n\s*\n", text):
+        lines = [l for l in block.split("\n") if l.strip()]
+        if len(lines) == 1 and HEAD.match(lines[0]):
+            if cur["paragraphs"]:
+                out.append(cur)
+            cur = {"title": lines[0].strip(), "paragraphs": []}; continue
+        para = re.sub(r"-\n(\w)", r"\1", "\n".join(lines))
+        para = re.sub(r"\s+", " ", para).strip()
+        words = para.split()
+        if len(words) > 40 and sum(w.isalpha() for w in words) / len(words) > 0.75:
+            cur["paragraphs"].append(para)
+    if cur["paragraphs"]:
+        out.append(cur)
+    return out
+
+
+def fetch_text(c):
+    """Sections of a candidate's full text, or None. Europe PMC XML, then arXiv PDF, then the open PDF."""
+    tried = []
+    if c.get("pmcid"):
+        try:
+            secs = jats_sections(get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/{c['pmcid']}/fullTextXML"))
+            if sum(len(s["paragraphs"]) for s in secs) >= 12:
+                return secs, "europepmc"
+        except Exception as e:   # noqa: BLE001
+            tried.append(f"pmc: {e}")
+    for url in ([f"https://arxiv.org/pdf/{c['arxiv']}"] if c.get("arxiv") else []) + ([c["pdf"]] if c.get("pdf") else []):
+        try:
+            data = get(url, timeout=90, binary=True)
+            if not data.startswith(b"%PDF"):
+                tried.append(f"{url}: not a PDF"); continue
+            secs = pdf_sections(data)
+            if sum(len(s["paragraphs"]) for s in secs) >= 12:
+                return secs, "pdf"
+        except Exception as e:   # noqa: BLE001
+            tried.append(f"{url}: {e}")
+    return None, "; ".join(tried)[:200]
+
+
+def norm_section(title):
+    t = title.lower()
+    for k in ("abstract", "introduction", "result", "discussion", "method", "conclusion"):
+        if k in t:
+            return k
+    return "other"
+
+
+# ----------------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("project")
+    ap.add_argument("--venue", required=True, help="venue card name, e.g. plos_cb")
+    ap.add_argument("--manuscript")
+    ap.add_argument("--out")
+    ap.add_argument("--n", type=int, default=30, help="papers to download")
+    ap.add_argument("--keep", type=int, default=10, help="papers kept as the style reference")
+    ap.add_argument("--max-age", type=int, default=30, help="reuse a corpus for the same venue younger than this (days)")
+    ap.add_argument("--force", action="store_true")
+    a = ap.parse_args()
+    proj = pathlib.Path(a.project).resolve()
+    ms = None
+    if a.manuscript:
+        ms = pathlib.Path(a.manuscript)
+        ms = ms if ms.is_absolute() else (proj / ms)
+    root = proj / "project" / "writing" / "corpus"
+    if not a.force and not a.out and root.exists():
+        for d in sorted(root.iterdir(), reverse=True):
+            meta = d / "corpus.json"
+            if meta.exists() and (d / "style_profile.md").exists():
+                info = json.loads(meta.read_text())
+                age = (dt.date.today() - dt.date.fromisoformat(info.get("date", "2000-01-01"))).days
+                if info.get("venue") == a.venue and age <= a.max_age:
+                    print(f"reusing {d} ({age} days old; --force to rebuild)"); print(d); return
+                break
+    out = pathlib.Path(a.out).resolve() if a.out else root / dt.date.today().isoformat()
+    (out / "papers").mkdir(parents=True, exist_ok=True)
+    sys.path.insert(0, str(LAB / "bin")); import labprofile  # noqa: E402
+    card = labprofile.venue(a.venue)
+    venue_card = card.read_text(encoding="utf-8") if card.exists() else a.venue
+    venue_name = VENUE_SOURCE.get(a.venue, a.venue)
+    seed = manuscript_seed(proj, ms)
+
+    # 1. queries
+    q = LW.call(spec("queries"), LW.fill(PROMPTS / "queries.md", INPUTS=(
+        f"## VENUE\n{venue_card}\n\n## TARGET.md\n{seed['target']}\n\n## MANUSCRIPT TITLE\n{seed['title']}\n\n## ABSTRACT\n{seed['abstract']}\n\n"
+        f"## INTRODUCTION (plain text)\n{seed['intro']}")), "1_queries", out)
+    queries = [x for x in q.get("queries", []) if isinstance(x, str)][:10]
+    print(f"queries: {queries}", flush=True)
+
+    # 2. search
+    cands = {}
+    sid = source_id(venue_name)
+    for k, qq in enumerate(queries):
+        for w in openalex(qq):
+            c = candidate(w, venue_name); cands.setdefault(c["id"], c)
+        if sid and k < 6:
+            for w in openalex(qq, f"primary_location.source.id:{sid}", per_page=25):
+                c = candidate(w, venue_name); cands.setdefault(c["id"], c)
+        time.sleep(0.3)
+    cands = [c for c in cands.values() if c["title"] and (c["pmcid"] or c["arxiv"] or c["pdf"]) and len(c["abstract"].split()) > 40]
+    print(f"candidates with full text routes: {len(cands)} (venue matches: {sum(c['venue_match'] for c in cands)})", flush=True)
+    if len(cands) < a.n:
+        print("  ! fewer candidates than requested", flush=True)
+    # pre-rank in code (search relevance, citations per year) to keep the ranking prompt to ~160 papers
+    yr = dt.date.today().year
+    pre = sorted(cands, key=lambda c: -(math.log1p(c["relevance"]) + 0.35 * math.log1p(c["cites"] / max(1, yr - (c["year"] or yr) + 1)) + 0.6 * c["venue_match"]))[:160]
+
+    # 3. rank
+    lst = "\n\n".join(f"[{c['id']}] {c['title']} ({c['venue']}, {c['year']}, {c['cites']} citations)\n{' '.join(c['abstract'].split()[:90])}" for c in pre)
+    rk = LW.call(spec("rank"), LW.fill(PROMPTS / "rank.md", N=min(len(pre), a.n + 15), INPUTS=(
+        f"## VENUE\n{venue_card}\n\n## MANUSCRIPT\nTitle: {seed['title']}\nAbstract: {seed['abstract']}\n\nTARGET (question and hypotheses):\n{seed['target'][:5000]}\n\n"
+        f"## CANDIDATES\n{lst}")), "2_rank", out)
+    by_id = {c["id"]: c for c in pre}
+    ranked = [by_id[r["id"]] | {"closeness": r.get("closeness"), "why_close": r.get("why", "")} for r in rk.get("ranked", []) if r.get("id") in by_id]
+    print(f"ranked: {len(ranked)}", flush=True)
+
+    # 4. download the top n with readable full text
+    got = []
+    def dl(c):
+        secs, how = fetch_text(c)
+        return c, secs, how
+    with cf.ThreadPoolExecutor(6) as ex:
+        for c, secs, how in ex.map(dl, ranked):
+            if len(got) >= a.n:
+                break
+            if secs:
+                k = len(got) + 1
+                c = dict(c, k=k, source=how, words=sum(len(p.split()) for s in secs for p in s["paragraphs"]))
+                (out / "papers" / f"{k:02d}.json").write_text(json.dumps({"meta": c, "sections": secs}, indent=1, ensure_ascii=False), encoding="utf-8")
+                got.append(c)
+            else:
+                c["download_failed"] = how
+    print(f"downloaded: {len(got)} papers ({sum(c['source'] == 'europepmc' for c in got)} from Europe PMC XML)", flush=True)
+    if not got:
+        sys.exit("no full text could be downloaded")
+
+    # 5. select the best `keep`
+    def sample(c):
+        d = json.loads((out / "papers" / f"{c['k']:02d}.json").read_text())
+        pick = {}
+        for s in d["sections"]:
+            ns = norm_section(s["title"])
+            if ns in ("introduction", "result", "discussion") and ns not in pick and s["paragraphs"]:
+                ps = s["paragraphs"]
+                pick[ns] = ps[min(len(ps) - 1, 1 if ns == "result" else 0)]
+        return "\n".join(f"  {k}: {' '.join(v.split()[:170])}" for k, v in pick.items())
+    papers = "\n\n".join(f"[{c['k']:02d}] {c['title']} ({c['venue']}, {c['year']}, {c['cites']} citations; closeness {c.get('closeness')})\n"
+                         f"  abstract: {' '.join(c['abstract'].split()[:120])}\n{sample(c)}" for c in got)
+    sel = LW.call(spec("select"), LW.fill(PROMPTS / "select.md", KEEP=a.keep, INPUTS=(
+        f"## VENUE\n{venue_card}\n\n## MANUSCRIPT\nTitle: {seed['title']}\nAbstract: {seed['abstract']}\n\n## PAPERS\n{papers}")), "3_select", out)
+    scores = {int(str(s.get("k")).lstrip("0") or 0): s for s in sel.get("papers", []) if str(s.get("k", "")).strip("0").isdigit()}
+    keep = [int(str(k).lstrip("0")) for k in sel.get("selected", []) if str(k).strip("0").isdigit()][:a.keep]
+    keep = [k for k in keep if any(c["k"] == k for c in got)]
+    print(f"selected: {keep}", flush=True)
+
+    # 6. label every paragraph of the kept papers
+    def label(k):
+        d = json.loads((out / "papers" / f"{k:02d}.json").read_text())
+        items, flat = [], []
+        for si, s in enumerate(d["sections"]):
+            for pi, p in enumerate(s["paragraphs"]):
+                if 50 <= len(p.split()) <= 320:
+                    pid = f"{k:02d}.{si}.{pi}"
+                    items.append(f"[{pid}] (section: {s['title'][:60]})\n{p}"); flat.append((pid, s["title"], p))
+        if not items:
+            return k, []
+        try:
+            res = LW.call(spec("label"), LW.fill(PROMPTS / "label.md", FUNCTIONS=", ".join(FUNCTIONS), INPUTS="\n\n".join(items[:110])), f"4_label_{k:02d}", out)
+        except RuntimeError:
+            return k, []
+        lab = res.get("paragraphs", {})
+        return k, [{"paper": k, "pid": pid, "section": st, "function": (lab.get(pid) or {}).get("function", "other"),
+                    "quality": (lab.get(pid) or {}).get("quality", 0), "why": (lab.get(pid) or {}).get("why", ""), "text": p}
+                   for pid, st, p in flat if pid in lab]
+    labelled = []
+    with cf.ThreadPoolExecutor(6) as ex:
+        for k, rows in ex.map(label, keep):
+            labelled += rows
+    # exemplars: per function, the best paragraphs, at most one per paper per function, quality >= 4
+    ex_rows = []
+    for f in FUNCTIONS:
+        if f == "other":
+            continue
+        rows = sorted([r for r in labelled if r["function"] == f and (r["quality"] or 0) >= 4], key=lambda r: -r["quality"])
+        seen = set()
+        for r in rows:
+            if r["paper"] in seen:
+                continue
+            seen.add(r["paper"]); ex_rows.append(r)
+            if len(seen) >= 4:
+                break
+    for r in ex_rows:
+        meta = next(c for c in got if c["k"] == r["paper"])
+        r.update(title=meta["title"], venue=meta["venue"], year=meta["year"])
+    with (out / "exemplars.jsonl").open("w", encoding="utf-8") as fh:
+        for r in ex_rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"exemplars: {len(ex_rows)} paragraphs over {len({r['function'] for r in ex_rows})} functions", flush=True)
+
+    # 7. statistics and the style profile
+    kept_paras = [p for k in keep for s in json.loads((out / "papers" / f"{k:02d}.json").read_text())["sections"] for p in s["paragraphs"]]
+    stats = {"corpus": LW.style_stats(kept_paras), "manuscript": LW.style_stats(seed["paragraphs"]) if seed["paragraphs"] else None,
+             "per_paper": {k: LW.style_stats([p for s in json.loads((out / "papers" / f"{k:02d}.json").read_text())["sections"] for p in s["paragraphs"]]) for k in keep}}
+    (out / "stats.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    exm = "\n\n".join(f"[{r['function']}] ({r['title'][:80]}, {r['venue']} {r['year']}; quality {r['quality']})\n{r['text']}" for r in ex_rows)
+    msp = "\n\n".join(LW.plain(p) for p in seed["paragraphs"][:12])
+    prof = LW.call(spec("profile"), LW.fill(PROMPTS / "profile.md", INPUTS=(
+        f"## VENUE\n{venue_card}\n\n## COMPUTED STATISTICS (corpus = the {len(keep)} kept papers; manuscript = the lab's draft)\n{json.dumps({k: v for k, v in stats.items() if k != 'per_paper'}, indent=1)}\n\n"
+        f"## EXEMPLAR PARAGRAPHS BY FUNCTION\n{exm}\n\n## THE LAB'S MANUSCRIPT (first paragraphs, plain text)\n{msp}")), "5_profile", out)
+    (out / "style_profile.md").write_text(prof.get("profile_md", "(the profile call returned nothing)"), encoding="utf-8")
+
+    # records
+    info = {"date": dt.date.today().isoformat(), "venue": a.venue, "venue_source": venue_name, "manuscript": str(ms) if ms else None,
+            "queries": queries, "n_candidates": len(cands), "downloaded": got, "selected": keep, "selection": sel,
+            "failed": [{"id": c["id"], "title": c["title"], "why": c.get("download_failed")} for c in ranked if c.get("download_failed")]}
+    (out / "corpus.json").write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
+    md = [f"# Style corpus ({info['date']}, venue {a.venue})\n", f"Queries: {'; '.join(queries)}\n",
+          f"{len(cands)} open-access candidates, {len(got)} downloaded, {len(keep)} kept as the style reference.\n",
+          "| # | kept | paper | venue, year | cites | writing | closeness | venue fit | why |", "| -: | :-: | :- | :- | -: | -: | -: | -: | :- |"]
+    for c in got:
+        s = scores.get(c["k"], {})
+        md.append(f"| {c['k']} | {'✓' if c['k'] in keep else ''} | {c['title'][:90].replace('|', '/')} | {c['venue'][:40]}, {c['year']} | {c['cites']} | "
+                  f"{s.get('writing', '')} | {s.get('closeness', '')} | {s.get('venue_fit', '')} | {str(s.get('why', ''))[:140].replace('|', '/')} |")
+    md.append(f"\n## Why these {len(keep)}\n{sel.get('rationale', '')}\n")
+    (out / "selection.md").write_text("\n".join(md), encoding="utf-8")
+    (out / "README.md").write_text(
+        f"# Style corpus\n\nBuilt by `lab-corpus` on {info['date']} for venue `{a.venue}`. Open-access papers close to the manuscript, used only as a "
+        "style reference inside the lab: `style_profile.md` (how these papers write), `exemplars.jsonl` (model paragraphs by function), "
+        "`selection.md` (the 30 downloaded, the kept ones marked), `stats.json`, `papers/` (parsed text). Not for redistribution; "
+        "no sentence may be copied (lab-rewrite flags shared runs of 8 or more words).\n", encoding="utf-8")
+    line = (f"- {dt.datetime.now():%Y-%m-%d %H:%M} | style-corpus ({a.venue}) | {len(LW.COSTS)} agent calls | "
+            + ", ".join(f"{k} ${v:.2f}" for k, v in LW.cost_by_pass().items()) + f" | total ${LW.total_cost():.2f} | {out}")
+    with (proj / "log.md").open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+    (out / "costs.json").write_text(json.dumps(LW.COSTS, indent=1), encoding="utf-8")
+    print(line); print(out)
+
+
+if __name__ == "__main__":
+    main()
